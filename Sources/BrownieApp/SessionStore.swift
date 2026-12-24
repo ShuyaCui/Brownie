@@ -1,0 +1,998 @@
+import AppKit
+import BrownieCore
+import Foundation
+import Observation
+
+@MainActor
+@Observable
+final class SessionStore {
+    static let globalScope = "global"
+
+    var sessions: [SessionRecord] = []
+    var notes: [StickyNote] = []
+    var freedTodayCount: Int = 0
+    var settings: AppSettings = AppSettings()
+    var expandedId: String? = nil
+    var showingSettings: Bool = false
+    var pokeBubbles: [String: String] = [:]
+    var squishedIds: Set<String> = []
+    var activeFocusSessionId: String? = nil
+    var returnStack: ReturnBreadcrumbStack = ReturnBreadcrumbStack()
+    var statusMessage: String? = nil
+
+    private(set) var isAntigravityHookInstalled: Bool = false
+    private(set) var isCodexHookInstalled: Bool = false
+    private(set) var now: Date = Date()
+
+    @ObservationIgnored
+    private let socketServer: SocketServer
+    @ObservationIgnored
+    private let audio: AudioManager
+    @ObservationIgnored
+    private let notifications: NotificationManager
+    @ObservationIgnored
+    private let stateFileURL: URL
+    @ObservationIgnored
+    private let persistenceQueue = DispatchQueue(label: "com.brownie.state.persistence", qos: .utility)
+
+    @ObservationIgnored
+    private var isStarted: Bool = false
+    @ObservationIgnored
+    private var tickTimer: Timer?
+    @ObservationIgnored
+    private var freedCountDayKey: String = ""
+    @ObservationIgnored
+    private var lastReturnReminderBySession: [String: Date] = [:]
+    @ObservationIgnored
+    private var toastToken: UInt64 = 0
+    @ObservationIgnored
+    private var bubbleTokens: [String: UInt64] = [:]
+    @ObservationIgnored
+    private var squishTokens: [String: UInt64] = [:]
+    @ObservationIgnored
+    private var freeingTokens: [String: UInt64] = [:]
+    @ObservationIgnored
+    private var pokeLineCursor: [String: Int] = [:]
+    @ObservationIgnored
+    private var testEventCounter: Int = 0
+
+    private static let dayFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone.current
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter
+    }()
+
+    private static let pokeLinesByStatus: [AgentStatus: [String]] = [
+        .running: ["别戳，在跑单测！", "敲键盘冒烟中…", "马上了马上了！", "代码正在努力生长"],
+        .waiting: ["老板点允许！", "卡在审批这儿啦！", "救命，等拍板呢"],
+        .done: ["赏只袜子呗 🧦", "Diff 卷轴呈上！", "大功告成求放生"],
+        .error: ["哎哟报错了！", "快来看看报错信息", "我有点头晕…"],
+        .freeing: ["Free!! 🎉", "我自由啦！！"],
+        .ended: ["呼呼大睡中…", "zZz…", "再戳就要加班啦"]
+    ]
+
+    init(
+        socketServer: SocketServer = SocketServer(),
+        audio: AudioManager? = nil,
+        notifications: NotificationManager? = nil,
+        stateFileURL: URL? = nil
+    ) {
+        self.socketServer = socketServer
+        self.audio = audio ?? AudioManager()
+        self.notifications = notifications ?? NotificationManager()
+        self.stateFileURL = stateFileURL ?? Self.defaultStateFileURL()
+        self.freedCountDayKey = Self.currentDayKey()
+
+        self.notifications.onOpenSession = { [weak self] sessionId, isReturn in
+            guard let self else { return }
+            if isReturn {
+                self.openReturnedSession(sessionId)
+            } else {
+                self.focusSession(sessionId)
+            }
+        }
+
+        loadState()
+        refreshHookStatus()
+    }
+
+    // MARK: - Computed Properties
+
+    var activeSessions: [SessionRecord] {
+        sessions
+            .filter { !$0.isArchived }
+            .sorted { lhs, rhs in
+                let lhsRank = Self.displaySortRank(for: lhs.status)
+                let rhsRank = Self.displaySortRank(for: rhs.status)
+                if lhsRank != rhsRank {
+                    return lhsRank < rhsRank
+                }
+                if lhs.lastEventAt != rhs.lastEventAt {
+                    return lhs.lastEventAt > rhs.lastEventAt
+                }
+                return lhs.id < rhs.id
+            }
+    }
+
+    var leadSession: SessionRecord? {
+        let nonArchived = sessions.filter { !$0.isArchived }
+        let priorityOrder: [AgentStatus] = [.waiting, .running, .done, .error]
+        for targetStatus in priorityOrder {
+            if let match = nonArchived
+                .filter({ $0.status == targetStatus })
+                .max(by: { $0.lastEventAt < $1.lastEventAt }) {
+                return match
+            }
+        }
+        return nil
+    }
+
+    var waitingCount: Int {
+        activeSessions.filter { $0.status == .waiting }.count
+    }
+
+    var runningCount: Int {
+        activeSessions.filter { $0.status == .running }.count
+    }
+
+    var doneCount: Int {
+        activeSessions.filter { $0.status == .done }.count
+    }
+
+    var errorCount: Int {
+        activeSessions.filter { $0.status == .error }.count
+    }
+
+    var globalOpenNotesCount: Int {
+        notes.filter { $0.scope == Self.globalScope && !$0.isDone }.count
+    }
+
+    var topReturnSession: SessionRecord? {
+        let byId = Dictionary(
+            uniqueKeysWithValues: sessions
+                .filter { !$0.isArchived && $0.status != .freeing }
+                .map { ($0.id, $0) }
+        )
+        for id in returnStack.items.reversed() {
+            if let session = byId[id] {
+                return session
+            }
+        }
+        return nil
+    }
+
+    var isBgmPlaying: Bool {
+        audio.isBgmPlaying
+    }
+
+    // MARK: - Lifecycle
+
+    func start() {
+        guard !isStarted else { return }
+        isStarted = true
+
+        ensureTodayDayKey()
+        refreshHookStatus()
+        notifications.requestAuthorizationIfNeeded()
+
+        audio.isSfxEnabled = settings.sfxEnabled
+        audio.setLullabyMode(activeSessions.isEmpty)
+        if settings.bgmEnabled {
+            audio.startBgm(mode: settings.bgmMode, localBookmarkData: settings.localOSTBookmarkData)
+        }
+
+        socketServer.start { [weak self] event in
+            Task { @MainActor [weak self] in
+                self?.handle(event)
+            }
+        }
+
+        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.onTick()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        tickTimer = timer
+    }
+
+    func stop() {
+        isStarted = false
+        tickTimer?.invalidate()
+        tickTimer = nil
+        socketServer.stop()
+        audio.stopBgm()
+        persistStateSynchronously()
+    }
+
+    // MARK: - Hook Event Ingestion
+
+    func handle(_ event: HookEvent) {
+        ingestEvent(event, ignoreEnabledToggle: false)
+    }
+
+    private func ingestEvent(_ event: HookEvent, ignoreEnabledToggle: Bool) {
+        var needsPersist = false
+
+        if event.source == .codex && !settings.codexHasReceivedEvent && !ignoreEnabledToggle {
+            settings.codexHasReceivedEvent = true
+            needsPersist = true
+        }
+
+        if !ignoreEnabledToggle {
+            if event.source == .codex && !settings.codexEnabled {
+                if needsPersist { persistState() }
+                return
+            }
+            if event.source == .antigravity && !settings.antigravityEnabled {
+                if needsPersist { persistState() }
+                return
+            }
+        }
+
+        let existingIndex = sessions.firstIndex(where: { $0.id == event.sessionId })
+        var previousStatus: AgentStatus?
+        let updatedRecord: SessionRecord
+
+        if let index = existingIndex {
+            var record = sessions[index]
+            previousStatus = record.status
+
+            if record.status == .freeing && !event.shouldUpdateTitle {
+                if needsPersist { persistState() }
+                return
+            }
+
+            if record.isArchived {
+                if event.status == .ended {
+                    if needsPersist { persistState() }
+                    return
+                }
+                record.isArchived = false
+                record.startedAt = event.timestamp
+                record.endedAt = nil
+                record.diffFiles = []
+                record.totalAdded = 0
+                record.totalDeleted = 0
+                record.pendingCommand = nil
+                previousStatus = nil
+            } else if event.shouldUpdateTitle && (record.status == .done || record.status == .error || record.status == .ended || record.status == .freeing) {
+                if record.status == .freeing {
+                    _ = nextToken(&freeingTokens, for: event.sessionId)
+                    pokeBubbles.removeValue(forKey: event.sessionId)
+                }
+                record.startedAt = event.timestamp
+                record.endedAt = nil
+                record.diffFiles = []
+                record.totalAdded = 0
+                record.totalDeleted = 0
+                record.pendingCommand = nil
+            }
+
+            record.source = event.source
+            if let cwd = event.cwd, !cwd.isEmpty {
+                record.cwd = cwd
+            }
+            record.lastEventAt = event.timestamp
+
+            if event.shouldUpdateTitle && !record.isTitleCustom {
+                record.title = TaskTitleExtractor.extract(prompt: event.promptText, cwd: record.cwd)
+            }
+
+            record.status = event.status
+            switch event.status {
+            case .waiting:
+                record.pendingCommand = event.pendingCommand ?? event.summary ?? record.pendingCommand
+                record.endedAt = nil
+            case .running:
+                record.pendingCommand = nil
+                record.endedAt = nil
+            case .done, .ended:
+                record.pendingCommand = nil
+                record.endedAt = event.timestamp
+            case .error:
+                record.pendingCommand = event.summary ?? event.pendingCommand ?? record.pendingCommand
+                record.endedAt = event.timestamp
+            case .freeing:
+                record.pendingCommand = nil
+            }
+
+            sessions[index] = record
+            updatedRecord = record
+        } else {
+            if event.status == .ended {
+                if needsPersist { persistState() }
+                return
+            }
+
+            let initialPending: String?
+            switch event.status {
+            case .waiting:
+                initialPending = event.pendingCommand ?? event.summary
+            case .error:
+                initialPending = event.summary ?? event.pendingCommand
+            default:
+                initialPending = nil
+            }
+
+            let newRecord = SessionRecord(
+                id: event.sessionId,
+                source: event.source,
+                title: TaskTitleExtractor.extract(prompt: event.promptText, cwd: event.cwd),
+                isTitleCustom: false,
+                cwd: event.cwd,
+                targetApp: nil,
+                status: event.status,
+                startedAt: event.timestamp,
+                lastEventAt: event.timestamp,
+                endedAt: (event.status == .done || event.status == .error) ? event.timestamp : nil,
+                pendingCommand: initialPending,
+                diffFiles: [],
+                totalAdded: 0,
+                totalDeleted: 0,
+                isArchived: false
+            )
+            sessions.append(newRecord)
+            updatedRecord = newRecord
+        }
+
+        if previousStatus != event.status {
+            handleStatusTransition(to: event.status, record: updatedRecord)
+        }
+
+        // Return Stack auto-remind triggers when finishing work in the interrupting session.
+        if event.sessionId == activeFocusSessionId {
+            let approvedFromWaiting = (previousStatus == .waiting && event.status == .running)
+            let startedNewTurn = event.shouldUpdateTitle
+            if approvedFromWaiting || startedNewTurn {
+                triggerReturnReminderIfNeeded(leavingSessionId: event.sessionId)
+            }
+        }
+
+        pruneReturnStack()
+        audio.setLullabyMode(activeSessions.isEmpty)
+        persistState()
+    }
+
+    private func handleStatusTransition(to status: AgentStatus, record: SessionRecord) {
+        switch status {
+        case .waiting:
+            audio.playSfx(.bell)
+            notifications.notifyWaiting(session: record)
+
+        case .done:
+            audio.playSfx(.loot)
+            if let cwd = record.cwd, !cwd.isEmpty {
+                let sessionId = record.id
+                Task { @MainActor [weak self] in
+                    let stats = await GitDiffInspector.inspect(cwd: cwd)
+                    guard let self else { return }
+                    guard let index = self.sessions.firstIndex(where: { $0.id == sessionId }),
+                          !self.sessions[index].isArchived,
+                          self.sessions[index].status == .done else {
+                        return
+                    }
+                    self.sessions[index].diffFiles = stats.files
+                    self.sessions[index].totalAdded = stats.totalAdded
+                    self.sessions[index].totalDeleted = stats.totalDeleted
+                    self.persistState()
+                    self.notifications.notifyDone(
+                        session: self.sessions[index],
+                        minSeconds: self.settings.doneNotificationMinSeconds
+                    )
+                }
+            } else {
+                notifications.notifyDone(session: record, minSeconds: settings.doneNotificationMinSeconds)
+            }
+
+        case .error:
+            audio.playSfx(.bell)
+            notifications.notifyError(session: record)
+            if let cwd = record.cwd, !cwd.isEmpty {
+                let sessionId = record.id
+                Task { @MainActor [weak self] in
+                    let stats = await GitDiffInspector.inspect(cwd: cwd)
+                    guard let self else { return }
+                    guard let index = self.sessions.firstIndex(where: { $0.id == sessionId }),
+                          !self.sessions[index].isArchived,
+                          self.sessions[index].status == .error else {
+                        return
+                    }
+                    self.sessions[index].diffFiles = stats.files
+                    self.sessions[index].totalAdded = stats.totalAdded
+                    self.sessions[index].totalDeleted = stats.totalDeleted
+                    self.persistState()
+                }
+            }
+
+        case .running, .ended, .freeing:
+            break
+        }
+    }
+
+    // MARK: - Focus & Return Stack Actions
+
+    func focusSession(_ sessionId: String) {
+        guard let session = sessions.first(where: { $0.id == sessionId && !$0.isArchived && $0.status != .freeing }) else {
+            return
+        }
+
+        returnStack.recordInterruption(
+            previousFocusId: activeFocusSessionId,
+            jumpingTo: sessionId,
+            activeSessionIds: activeSelectableSessionIds()
+        )
+        activeFocusSessionId = sessionId
+        expandedId = sessionId
+        WindowFocuser.focus(targetApp: session.targetApp, source: session.source, cwd: session.cwd)
+        persistState()
+    }
+
+    func bookmarkAsHalfRead(_ sessionId: String) {
+        guard sessions.contains(where: { $0.id == sessionId && !$0.isArchived && $0.status != .freeing }) else {
+            return
+        }
+
+        if returnStack.items.contains(sessionId) {
+            returnStack.remove(sessionId)
+            showToast("已取消未看完标记")
+        } else {
+            returnStack.push(sessionId)
+            if activeFocusSessionId == sessionId {
+                activeFocusSessionId = nil
+            }
+            showToast("已夹书签 · 稍后提醒回来")
+        }
+        persistState()
+    }
+
+    func returnToPreviousSession() {
+        let validIds = activeSelectableSessionIds()
+        while let candidateId = returnStack.pop() {
+            if validIds.contains(candidateId),
+               let session = sessions.first(where: { $0.id == candidateId && !$0.isArchived }) {
+                activeFocusSessionId = session.id
+                expandedId = session.id
+                audio.playSfx(.poke)
+                WindowFocuser.focus(targetApp: session.targetApp, source: session.source, cwd: session.cwd)
+                persistState()
+                return
+            }
+        }
+        persistState()
+    }
+
+    func dismissReturnTop() {
+        if let top = topReturnSession {
+            returnStack.remove(top.id)
+        } else {
+            returnStack.pop()
+        }
+        pruneReturnStack()
+        persistState()
+    }
+
+    func isBookmarked(_ sessionId: String) -> Bool {
+        returnStack.items.contains(sessionId)
+    }
+
+    // MARK: - Session Interaction Actions
+
+    func poke(_ sessionId: String) {
+        guard let session = sessions.first(where: { $0.id == sessionId }) else { return }
+
+        audio.playSfx(.poke)
+
+        let lines = Self.pokeLinesByStatus[session.status] ?? ["嗨！"]
+        let cursor = pokeLineCursor[sessionId, default: 0]
+        let line = lines[cursor % lines.count]
+        pokeLineCursor[sessionId] = cursor &+ 1
+
+        squishedIds.insert(sessionId)
+        let squishToken = nextToken(&squishTokens, for: sessionId)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 260_000_000)
+            guard let self, self.squishTokens[sessionId] == squishToken else { return }
+            self.squishedIds.remove(sessionId)
+        }
+
+        pokeBubbles[sessionId] = line
+        let bubbleToken = nextToken(&bubbleTokens, for: sessionId)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_400_000_000)
+            guard let self, self.bubbleTokens[sessionId] == bubbleToken else { return }
+            self.pokeBubbles.removeValue(forKey: sessionId)
+        }
+    }
+
+    func giveSock(_ sessionId: String) {
+        guard let index = sessions.firstIndex(where: {
+            $0.id == sessionId && !$0.isArchived && $0.status != .freeing
+        }) else {
+            return
+        }
+
+        audio.playSfx(.sock)
+        sessions[index].status = .freeing
+        sessions[index].pendingCommand = nil
+
+        pokeBubbles[sessionId] = "Free!! 🎉"
+        _ = nextToken(&bubbleTokens, for: sessionId)
+
+        if expandedId == sessionId {
+            expandedId = nil
+        }
+        if activeFocusSessionId == sessionId {
+            activeFocusSessionId = nil
+        }
+        returnStack.remove(sessionId)
+        persistState()
+
+        let token = nextToken(&freeingTokens, for: sessionId)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 900_000_000)
+            guard let self, self.freeingTokens[sessionId] == token else { return }
+
+            if let currentIndex = self.sessions.firstIndex(where: { $0.id == sessionId }) {
+                self.sessions[currentIndex].isArchived = true
+                self.sessions[currentIndex].endedAt = self.sessions[currentIndex].endedAt ?? Date()
+            }
+            self.returnStack.remove(sessionId)
+            if self.activeFocusSessionId == sessionId {
+                self.activeFocusSessionId = nil
+            }
+            self.pokeBubbles.removeValue(forKey: sessionId)
+            self.squishedIds.remove(sessionId)
+
+            self.ensureTodayDayKey()
+            self.freedTodayCount += 1
+            self.audio.setLullabyMode(self.activeSessions.isEmpty)
+            self.persistState()
+
+            // Trigger #3: remind user to return after freeing an interrupting session.
+            self.triggerReturnReminderIfNeeded(leavingSessionId: sessionId)
+        }
+    }
+
+    func approveLocally(_ sessionId: String) {
+        guard let index = sessions.firstIndex(where: {
+            $0.id == sessionId && !$0.isArchived && $0.status == .waiting
+        }) else {
+            return
+        }
+
+        sessions[index].status = .running
+        sessions[index].pendingCommand = nil
+        sessions[index].lastEventAt = Date()
+        audio.playSfx(.poke)
+        triggerReturnReminderIfNeeded(leavingSessionId: sessionId)
+        persistState()
+    }
+
+    func renameSession(_ sessionId: String, title: String) {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let index = sessions.firstIndex(where: { $0.id == sessionId }) else {
+            return
+        }
+        sessions[index].title = trimmed
+        sessions[index].isTitleCustom = true
+        persistState()
+    }
+
+    func toggleExpand(_ id: String) {
+        expandedId = (expandedId == id) ? nil : id
+    }
+
+    // MARK: - Sticky Notes
+
+    func openNotes(for scope: String) -> [StickyNote] {
+        notes
+            .filter { $0.scope == scope && !$0.isDone }
+            .sorted { $0.createdAt < $1.createdAt }
+    }
+
+    func allNotes(for scope: String) -> [StickyNote] {
+        notes
+            .filter { $0.scope == scope }
+            .sorted { lhs, rhs in
+                if lhs.isDone != rhs.isDone {
+                    return !lhs.isDone && rhs.isDone
+                }
+                return lhs.createdAt < rhs.createdAt
+            }
+    }
+
+    func addNote(scope: String, text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        notes.append(StickyNote(scope: scope, text: trimmed))
+        audio.playSfx(.tack)
+        persistState()
+        showToast("已贴上便签 📌")
+    }
+
+    func toggleNote(_ id: UUID) {
+        guard let index = notes.firstIndex(where: { $0.id == id }) else { return }
+        notes[index].isDone.toggle()
+        audio.playSfx(.tack)
+        persistState()
+    }
+
+    func deleteNote(_ id: UUID) {
+        let before = notes.count
+        notes.removeAll { $0.id == id }
+        if notes.count != before {
+            persistState()
+        }
+    }
+
+    @discardableResult
+    func copyPromptForSession(_ sessionId: String) -> Int {
+        let open = openNotes(for: sessionId)
+        guard !open.isEmpty else {
+            showToast("暂无未完成便签")
+            return 0
+        }
+
+        let content = open.enumerated().map { index, note in
+            "\(index + 1). \(note.text)"
+        }.joined(separator: "\n")
+
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(content, forType: .string)
+
+        showToast("已复制 \(open.count) 条便签")
+        return open.count
+    }
+
+    // MARK: - Audio & Settings Controls
+
+    func toggleBgm() {
+        settings.bgmEnabled.toggle()
+        if settings.bgmEnabled {
+            audio.setLullabyMode(activeSessions.isEmpty)
+            audio.startBgm(mode: settings.bgmMode, localBookmarkData: settings.localOSTBookmarkData)
+            showToast(settings.bgmMode == .localFolder ? "已开启本地 OST" : "已开启田园像素 BGM")
+        } else {
+            audio.stopBgm()
+            showToast("背景音乐已静音")
+        }
+        persistState()
+    }
+
+    func toggleSfx() {
+        settings.sfxEnabled.toggle()
+        audio.isSfxEnabled = settings.sfxEnabled
+        if settings.sfxEnabled {
+            audio.playSfx(.tack)
+        }
+        persistState()
+    }
+
+    func toggleBgmMode() {
+        settings.bgmMode = (settings.bgmMode == .builtin) ? .localFolder : .builtin
+        if settings.bgmEnabled {
+            audio.startBgm(mode: settings.bgmMode, localBookmarkData: settings.localOSTBookmarkData)
+        }
+        if settings.bgmMode == .localFolder && settings.localOSTBookmarkData == nil {
+            showToast("请选择本地 OST 目录")
+        }
+        persistState()
+    }
+
+    func chooseLocalOSTFolder() {
+        guard let picked = audio.pickLocalOSTFolder() else { return }
+        settings.localOSTPath = picked.path
+        settings.localOSTBookmarkData = picked.bookmarkData
+        settings.bgmMode = .localFolder
+        if settings.bgmEnabled {
+            audio.startBgm(mode: .localFolder, localBookmarkData: picked.bookmarkData)
+        }
+        showToast("已绑定本地 OST 目录")
+        persistState()
+    }
+
+    func setAntigravityEnabled(_ enabled: Bool) {
+        do {
+            if enabled {
+                try HookConfigInstaller.installAntigravity()
+                settings.antigravityEnabled = true
+                showToast("已接入 Antigravity hooks")
+            } else {
+                try HookConfigInstaller.uninstallAntigravity()
+                settings.antigravityEnabled = false
+                showToast("已断开 Antigravity hooks")
+            }
+        } catch {
+            showToast("Antigravity 配置失败：\(error.localizedDescription)")
+        }
+        refreshHookStatus()
+        persistState()
+    }
+
+    func setCodexEnabled(_ enabled: Bool) {
+        do {
+            if enabled {
+                try HookConfigInstaller.installCodex()
+                settings.codexEnabled = true
+                showToast(
+                    settings.codexHasReceivedEvent
+                        ? "已接入 Codex hooks"
+                        : "已写入 Codex hooks · 待 /hooks Trust"
+                )
+            } else {
+                try HookConfigInstaller.uninstallCodex()
+                settings.codexEnabled = false
+                showToast("已断开 Codex hooks")
+            }
+        } catch {
+            showToast("Codex 配置失败：\(error.localizedDescription)")
+        }
+        refreshHookStatus()
+        persistState()
+    }
+
+    func refreshHookStatus() {
+        isAntigravityHookInstalled = HookConfigInstaller.isAntigravityInstalled()
+        isCodexHookInstalled = HookConfigInstaller.isCodexInstalled()
+    }
+
+    func sendTestEvent() {
+        testEventCounter &+= 1
+        let demoId = "demo-brownie-test"
+        let currentStatus = sessions.first(where: { $0.id == demoId && !$0.isArchived })?.status
+
+        let event: HookEvent
+        switch currentStatus {
+        case .running:
+            event = HookEvent(
+                source: .antigravity,
+                eventName: "PreToolUse",
+                sessionId: demoId,
+                cwd: FileManager.default.homeDirectoryForCurrentUser.path,
+                pendingCommand: "demo: 要不要放行这条测试审批？",
+                status: .waiting,
+                timestamp: Date(),
+                shouldUpdateTitle: false
+            )
+        case .waiting:
+            event = HookEvent(
+                source: .antigravity,
+                eventName: "Stop",
+                sessionId: demoId,
+                cwd: FileManager.default.homeDirectoryForCurrentUser.path,
+                summary: "测试事件已完成",
+                status: .done,
+                timestamp: Date(),
+                shouldUpdateTitle: false
+            )
+        default:
+            event = HookEvent(
+                source: .antigravity,
+                eventName: "PreInvocation",
+                sessionId: demoId,
+                cwd: FileManager.default.homeDirectoryForCurrentUser.path,
+                promptText: "体验测试任务 #\(testEventCounter)",
+                status: .running,
+                timestamp: Date(),
+                shouldUpdateTitle: true
+            )
+        }
+
+        if isStarted && settings.antigravityEnabled {
+            let targetSocketPath = socketServer.socketPath
+            Task.detached(priority: .utility) { [weak self] in
+                let sent = SocketClient.send(event: event, socketPath: targetSocketPath, timeoutMs: 80)
+                if !sent {
+                    await MainActor.run {
+                        self?.ingestEvent(event, ignoreEnabledToggle: true)
+                    }
+                }
+            }
+        } else {
+            ingestEvent(event, ignoreEnabledToggle: true)
+        }
+        showToast("已发送测试事件")
+    }
+
+    // MARK: - Formatting
+
+    func elapsedText(for session: SessionRecord) -> String {
+        let end = session.endedAt ?? now
+        let totalSeconds = max(0, Int(end.timeIntervalSince(session.startedAt)))
+        let hours = totalSeconds / 3600
+        let minutes = (totalSeconds % 3600) / 60
+        let seconds = totalSeconds % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, minutes, seconds)
+        }
+        return String(format: "%02d:%02d", minutes, seconds)
+    }
+
+    // MARK: - Return Reminder & Timers
+
+    private func triggerReturnReminderIfNeeded(leavingSessionId: String) {
+        pruneReturnStack()
+        guard let returnSession = topReturnSession,
+              returnSession.id != leavingSessionId else {
+            return
+        }
+
+        let current = Date()
+        if let lastForSession = lastReturnReminderBySession[returnSession.id],
+           current.timeIntervalSince(lastForSession) < 5.0 {
+            return
+        }
+
+        lastReturnReminderBySession[returnSession.id] = current
+        notifications.notifyReturnToPrevious(session: returnSession)
+        showToast("🔖 回到刚才：\(returnSession.title)")
+    }
+
+    private func openReturnedSession(_ sessionId: String) {
+        if let session = sessions.first(where: { $0.id == sessionId && !$0.isArchived && $0.status != .freeing }) {
+            returnStack.remove(sessionId)
+            activeFocusSessionId = session.id
+            expandedId = session.id
+            audio.playSfx(.poke)
+            WindowFocuser.focus(targetApp: session.targetApp, source: session.source, cwd: session.cwd)
+            persistState()
+        } else {
+            returnToPreviousSession()
+        }
+    }
+
+    private func onTick() {
+        now = Date()
+        if ensureTodayDayKey() {
+            persistState()
+        }
+    }
+
+    @discardableResult
+    private func ensureTodayDayKey() -> Bool {
+        let today = Self.currentDayKey()
+        guard freedCountDayKey != today else { return false }
+        freedCountDayKey = today
+        freedTodayCount = 0
+        return true
+    }
+
+    private func pruneReturnStack() {
+        returnStack.prune(keeping: activeSelectableSessionIds())
+    }
+
+    private func activeSelectableSessionIds() -> Set<String> {
+        Set(
+            sessions
+                .filter { !$0.isArchived && $0.status != .freeing }
+                .map(\.id)
+        )
+    }
+
+    private func showToast(_ message: String) {
+        statusMessage = message
+        toastToken &+= 1
+        let expected = toastToken
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
+            guard let self, self.toastToken == expected else { return }
+            self.statusMessage = nil
+        }
+    }
+
+    private func nextToken(_ storage: inout [String: UInt64], for key: String) -> UInt64 {
+        let next = storage[key, default: 0] &+ 1
+        storage[key] = next
+        return next
+    }
+
+    // MARK: - Persistence
+
+    private func snapshot() -> PersistedState {
+        PersistedState(
+            sessions: sessions,
+            notes: notes,
+            freedTodayCount: freedTodayCount,
+            freedCountDayKey: freedCountDayKey,
+            settings: settings,
+            activeFocusSessionId: activeFocusSessionId,
+            returnStack: returnStack
+        )
+    }
+
+    private func loadState() {
+        guard let data = try? Data(contentsOf: stateFileURL) else {
+            return
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let loaded = try? decoder.decode(PersistedState.self, from: data) else {
+            return
+        }
+
+        sessions = loaded.sessions
+        notes = loaded.notes
+        settings = loaded.settings
+        freedTodayCount = loaded.freedTodayCount
+        freedCountDayKey = loaded.freedCountDayKey
+        activeFocusSessionId = loaded.activeFocusSessionId
+        returnStack = loaded.returnStack
+
+        // Archive any sessions caught mid-freeing animation across an app restart.
+        for index in sessions.indices where !sessions[index].isArchived && sessions[index].status == .freeing {
+            sessions[index].isArchived = true
+            sessions[index].endedAt = sessions[index].endedAt ?? Date()
+        }
+
+        let validIds = activeSelectableSessionIds()
+        returnStack.prune(keeping: validIds)
+        if let activeId = activeFocusSessionId, !validIds.contains(activeId) {
+            activeFocusSessionId = nil
+        }
+
+        ensureTodayDayKey()
+        audio.isSfxEnabled = settings.sfxEnabled
+    }
+
+    private func persistState() {
+        let state = snapshot()
+        let url = stateFileURL
+        persistenceQueue.async {
+            Self.writeStateAtomically(state, to: url)
+        }
+    }
+
+    private func persistStateSynchronously() {
+        let state = snapshot()
+        let url = stateFileURL
+        persistenceQueue.sync {
+            Self.writeStateAtomically(state, to: url)
+        }
+    }
+
+    nonisolated private static func writeStateAtomically(_ state: PersistedState, to url: URL) {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(state) else { return }
+
+        let parent = url.deletingLastPathComponent()
+        do {
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+            try data.write(to: url, options: .atomic)
+        } catch {
+            // Silently ignore transient write errors to keep menu bar companion responsive.
+        }
+    }
+
+    private static func defaultStateFileURL() -> URL {
+        let fm = FileManager.default
+        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        return appSupport
+            .appendingPathComponent("Brownie", isDirectory: true)
+            .appendingPathComponent("state.json")
+    }
+
+    private static func currentDayKey() -> String {
+        dayFormatter.string(from: Date())
+    }
+
+    private static func displaySortRank(for status: AgentStatus) -> Int {
+        switch status {
+        case .freeing: return 0
+        case .waiting: return 1
+        case .running: return 2
+        case .error: return 3
+        case .done: return 4
+        case .ended: return 5
+        }
+    }
+}
