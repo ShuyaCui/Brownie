@@ -6,7 +6,7 @@
 
 Brownie 灵感源自苏格兰民间传说中的家养小精灵（Brownie，公有领域 folklore，零 IP 风险），搭配温暖的田园像素风格：当多个 AI 编程 Agent 并行工作时，菜单栏上的像素小精灵会实时告诉你谁在干活、谁在等审批、谁已经完工。任务完成后，点击 **赏只袜子（🧦）** 即可将其放生归档，并累计今日放生数。
 
-- **平台 / Platform**: macOS 14.0+ (Sonoma), Swift 5.10+, native SwiftUI + AppKit (`LSUIElement = true`)
+- **平台 / Platform**: macOS 14.0+ (Sonoma), Swift 5.10+, native SwiftUI + AppKit（可在「应用程序」/ Spotlight 中可见，带像素专属图标，运行后保持轻量菜单栏 + 跨 App 悬浮窗）
 - **隐私 / Local-only**: 纯本地运行，通过 Unix Domain Socket (`~/.brownie/b.sock`) 通信，零云端依赖、零第三方 SwiftPM 依赖
 - **角色区分 / Distinct Sprites**（24×24 最近邻渲染，无模糊）：
   - **Codex**：绿色像素小精灵，戴 **黄色矿工安全帽**（带发光头灯）
@@ -39,8 +39,9 @@ swift run Brownie
 
 打包脚本会自动执行：
 1. `swift build -c release`
-2. 组装 `build/Brownie.app/Contents/`（含 `MacOS/Brownie`、`Helpers/brownie-hook` 与 `Info.plist`）
-3. 若环境存在 `codesign`，自动执行本地 ad-hoc 签名：
+2. 生成像素 Brownie 应用图标 `build/Brownie.app/Contents/Resources/AppIcon.icns`（自动调用 `iconutil`，不可用时使用纯 Python fallback）
+3. 组装 `build/Brownie.app/Contents/`（含 `MacOS/Brownie`、`Helpers/brownie-hook`、`Resources/AppIcon.icns` 与 `Info.plist`）
+4. 若环境存在 `codesign`，自动执行本地 ad-hoc 签名：
 
 ```bash
 codesign --force --deep --sign - build/Brownie.app

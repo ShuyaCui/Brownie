@@ -41,13 +41,35 @@ CONTENTS_DIR="$APP_DIR/Contents"
 
 echo "==> Assembling $APP_DIR..."
 rm -rf "$APP_DIR"
-mkdir -p "$CONTENTS_DIR/MacOS" "$CONTENTS_DIR/Helpers"
+mkdir -p "$CONTENTS_DIR/MacOS" "$CONTENTS_DIR/Helpers" "$CONTENTS_DIR/Resources"
 
 cp "$APP_BIN" "$CONTENTS_DIR/MacOS/Brownie"
 chmod +x "$CONTENTS_DIR/MacOS/Brownie"
 
 cp "$HOOK_BIN" "$CONTENTS_DIR/Helpers/brownie-hook"
 chmod +x "$CONTENTS_DIR/Helpers/brownie-hook"
+
+ICON_PATH="$CONTENTS_DIR/Resources/AppIcon.icns"
+ICON_SCRIPT="$SCRIPT_DIR/generate_app_icon.py"
+ICON_TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$ICON_TMP_DIR"' EXIT
+if command -v python3 >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
+    echo "==> Generating AppIcon.icns via iconutil..."
+    TMP_ICONSET="$ICON_TMP_DIR/AppIcon.iconset"
+    python3 "$ICON_SCRIPT" --iconset "$TMP_ICONSET"
+    iconutil -c icns "$TMP_ICONSET" -o "$ICON_PATH"
+elif command -v python3 >/dev/null 2>&1; then
+    echo "==> Generating AppIcon.icns via pure-Python fallback..."
+    python3 "$ICON_SCRIPT" --icns "$ICON_PATH"
+else
+    echo "Error: 'python3' is required to generate AppIcon.icns." >&2
+    exit 1
+fi
+
+if [[ ! -s "$ICON_PATH" ]]; then
+    echo "Error: failed to generate non-empty AppIcon.icns at $ICON_PATH" >&2
+    exit 1
+fi
 
 cat > "$CONTENTS_DIR/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -60,6 +82,8 @@ cat > "$CONTENTS_DIR/Info.plist" <<'EOF'
     <string>Brownie</string>
     <key>CFBundleExecutable</key>
     <string>Brownie</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.brownie.app</string>
     <key>CFBundlePackageType</key>
@@ -68,10 +92,10 @@ cat > "$CONTENTS_DIR/Info.plist" <<'EOF'
     <string>0.1.0</string>
     <key>CFBundleVersion</key>
     <string>1</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.developer-tools</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
-    <key>LSUIElement</key>
-    <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSUserNotificationAlertStyle</key>
@@ -91,6 +115,7 @@ echo ""
 echo "Done! Assembled: build/Brownie.app"
 echo "  Main binary : build/Brownie.app/Contents/MacOS/Brownie"
 echo "  Hook helper : build/Brownie.app/Contents/Helpers/brownie-hook"
+echo "  App icon    : build/Brownie.app/Contents/Resources/AppIcon.icns"
 echo "  Info.plist  : build/Brownie.app/Contents/Info.plist"
 echo "  Code signing: $SIGN_STATUS"
 echo ""
