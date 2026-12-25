@@ -52,7 +52,7 @@ final class AppUpdater {
         self.manifestURL = manifestURL
     }
 
-    static func readCurrentVersion(bundle: Bundle = .main) -> AppVersionInfo {
+    nonisolated static func readCurrentVersion(bundle: Bundle = .main) -> AppVersionInfo {
         let info = bundle.infoDictionary ?? [:]
         let rawVersion = (info["CFBundleShortVersionString"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
