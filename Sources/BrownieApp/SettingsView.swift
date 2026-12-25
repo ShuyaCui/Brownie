@@ -116,9 +116,9 @@ struct SettingsView: View {
                     Spacer()
 
                     Button {
-                        store.sendTestEvent()
+                        store.openCodexConfigFile()
                     } label: {
-                        Text("发送测试事件")
+                        Text("打开配置")
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(.primary)
                             .padding(.horizontal, 8)
@@ -129,6 +129,14 @@ struct SettingsView: View {
                             )
                     }
                     .buttonStyle(.plain)
+                    .help("在 Finder 中定位 hooks.json")
+                }
+
+                if store.isCodexHookInstalled && !store.settings.codexHasReceivedEvent {
+                    Text("在 Codex 中显示为「Hook 1 / 钩子 1」· 改完需重启 Codex，或在终端运行 codex 审批 /hooks")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
@@ -266,6 +274,30 @@ struct SettingsView: View {
 
     private var footerSection: some View {
         VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
+                Text("本地自检演示")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(.primary)
+
+                Spacer()
+
+                Button {
+                    store.sendTestEvent()
+                } label: {
+                    Text("模拟任务事件")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color.primary.opacity(0.08))
+                        )
+                }
+                .buttonStyle(.plain)
+                .help("仅在 Brownie 内部模拟一条演示任务，用于检查弹窗和音效，不会向 Codex 发送消息")
+            }
+
             Text("⌘⇧N 便签 · ⌘⇧R 回到上一个")
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)

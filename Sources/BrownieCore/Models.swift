@@ -47,6 +47,8 @@ public struct HookEvent: Codable, Sendable, Equatable {
     public let status: AgentStatus
     public let timestamp: Date
     public let shouldUpdateTitle: Bool
+    public let clientApp: String?
+    public let deepLinkURL: String?
 
     public init(
         source: AgentSource,
@@ -58,7 +60,9 @@ public struct HookEvent: Codable, Sendable, Equatable {
         summary: String? = nil,
         status: AgentStatus,
         timestamp: Date = Date(),
-        shouldUpdateTitle: Bool = false
+        shouldUpdateTitle: Bool = false,
+        clientApp: String? = nil,
+        deepLinkURL: String? = nil
     ) {
         self.source = source
         self.eventName = eventName
@@ -70,6 +74,8 @@ public struct HookEvent: Codable, Sendable, Equatable {
         self.status = status
         self.timestamp = timestamp
         self.shouldUpdateTitle = shouldUpdateTitle
+        self.clientApp = clientApp
+        self.deepLinkURL = deepLinkURL
     }
 }
 
@@ -89,6 +95,7 @@ public struct SessionRecord: Codable, Sendable, Equatable, Identifiable {
     public var totalAdded: Int
     public var totalDeleted: Int
     public var isArchived: Bool
+    public var deepLinkURL: String?
 
     public init(
         id: String,
@@ -105,7 +112,8 @@ public struct SessionRecord: Codable, Sendable, Equatable, Identifiable {
         diffFiles: [DiffFileStat] = [],
         totalAdded: Int = 0,
         totalDeleted: Int = 0,
-        isArchived: Bool = false
+        isArchived: Bool = false,
+        deepLinkURL: String? = nil
     ) {
         self.id = id
         self.source = source
@@ -122,6 +130,7 @@ public struct SessionRecord: Codable, Sendable, Equatable, Identifiable {
         self.totalAdded = totalAdded
         self.totalDeleted = totalDeleted
         self.isArchived = isArchived
+        self.deepLinkURL = deepLinkURL
     }
 }
 

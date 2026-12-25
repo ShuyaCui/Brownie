@@ -509,16 +509,31 @@ struct PopoverContentView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
-                .onTapGesture(count: 2) {
-                    guard session.status != .freeing, !isEditingTitle else { return }
-                    startRename(session)
-                }
                 .onTapGesture {
                     guard session.status != .freeing, !isEditingTitle else { return }
                     if store.editingTitleSessionId != nil {
                         cancelRename()
                     }
-                    store.toggleExpand(session.id)
+                    store.focusSession(session.id)
+                }
+                .help(session.source == .codex ? "点击直达 Codex 对应对话" : "点击切到 \(session.source.displayName)")
+
+                if session.status != .freeing {
+                    Button {
+                        if store.editingTitleSessionId != nil {
+                            cancelRename()
+                        }
+                        store.toggleExpand(session.id)
+                    } label: {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 22, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(isExpanded ? "收起详情" : "展开详情")
+                    .accessibilityLabel(isExpanded ? "收起详情" : "展开详情")
                 }
 
                 rowActionButton(for: session)
@@ -532,6 +547,33 @@ struct PopoverContentView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .animation(.easeInOut(duration: 0.16), value: bubble)
+        .contextMenu {
+            if session.status != .freeing {
+                Button("跳转到对应聊天") {
+                    store.focusSession(session.id)
+                }
+                Button(isExpanded ? "收起详情" : "展开详情") {
+                    store.toggleExpand(session.id)
+                }
+                Button("复制标题（⌘K 定位）") {
+                    store.copySessionTitle(session.id)
+                }
+                Divider()
+                Button("重命名任务") {
+                    startRename(session)
+                }
+                Button("记一条便签") {
+                    onOpenQuickNote(session.id)
+                }
+                Button(store.isBookmarked(session.id) ? "取消未看完标记" : "标记未看完（稍后提醒回来）") {
+                    store.bookmarkAsHalfRead(session.id)
+                }
+                Divider()
+                Button("赏只袜子放生 🧦") {
+                    store.giveSock(session.id)
+                }
+            }
+        }
     }
 
     private func metadataText(for session: SessionRecord, openNotesCount: Int) -> Text {
@@ -752,6 +794,18 @@ struct PopoverContentView: View {
                         .foregroundStyle(bookmarked ? Color.accentColor : Color.secondary)
                 }
                 .buttonStyle(.plain)
+
+                if session.source == .antigravity {
+                    Button {
+                        store.copySessionTitle(session.id)
+                    } label: {
+                        Text("复制标题")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("复制标题后在 Antigravity 按 ⌘K 粘贴即可定位")
+                }
 
                 Spacer()
 

@@ -280,6 +280,12 @@ final class SessionStore {
             if let cwd = event.cwd, !cwd.isEmpty {
                 record.cwd = cwd
             }
+            if let clientApp = event.clientApp, !clientApp.isEmpty {
+                record.targetApp = clientApp
+            }
+            if let deepLinkURL = event.deepLinkURL, !deepLinkURL.isEmpty {
+                record.deepLinkURL = deepLinkURL
+            }
             record.lastEventAt = event.timestamp
 
             if event.shouldUpdateTitle && !record.isTitleCustom {
@@ -328,7 +334,7 @@ final class SessionStore {
                 title: TaskTitleExtractor.extract(prompt: event.promptText, cwd: event.cwd),
                 isTitleCustom: false,
                 cwd: event.cwd,
-                targetApp: nil,
+                targetApp: event.clientApp,
                 status: event.status,
                 startedAt: event.timestamp,
                 lastEventAt: event.timestamp,
@@ -337,7 +343,8 @@ final class SessionStore {
                 diffFiles: [],
                 totalAdded: 0,
                 totalDeleted: 0,
-                isArchived: false
+                isArchived: false,
+                deepLinkURL: event.deepLinkURL
             )
             sessions.append(newRecord)
             updatedRecord = newRecord
@@ -430,9 +437,22 @@ final class SessionStore {
             activeSessionIds: activeSelectableSessionIds()
         )
         activeFocusSessionId = sessionId
-        expandedId = sessionId
-        WindowFocuser.focus(targetApp: session.targetApp, source: session.source, cwd: session.cwd)
+        let outcome = WindowFocuser.focus(session: session)
+        if session.source == .antigravity, case .activatedApp = outcome {
+            showToast("已切到 Antigravity（右键可复制标题 ⌘K 定位）")
+        }
         persistState()
+    }
+
+    func copySessionTitle(_ sessionId: String) {
+        guard let session = sessions.first(where: { $0.id == sessionId }) else {
+            return
+        }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(session.title, forType: .string)
+        audio.playSfx(.tack)
+        showToast("已复制标题 · 在 App 按 ⌘K 粘贴即可定位")
     }
 
     func bookmarkAsHalfRead(_ sessionId: String) {
@@ -459,9 +479,8 @@ final class SessionStore {
             if validIds.contains(candidateId),
                let session = sessions.first(where: { $0.id == candidateId && !$0.isArchived }) {
                 activeFocusSessionId = session.id
-                expandedId = session.id
                 audio.playSfx(.poke)
-                WindowFocuser.focus(targetApp: session.targetApp, source: session.source, cwd: session.cwd)
+                WindowFocuser.focus(session: session)
                 persistState()
                 return
             }
@@ -782,6 +801,15 @@ final class SessionStore {
         isCodexHookInstalled = HookConfigInstaller.isCodexInstalled()
     }
 
+    func openCodexConfigFile() {
+        let configURL = HookConfigInstaller.codexConfigURL
+        if FileManager.default.fileExists(atPath: configURL.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([configURL])
+        } else {
+            showToast("尚未写入 ~/.codex/hooks.json，请先打开开关")
+        }
+    }
+
     func sendTestEvent() {
         testEventCounter &+= 1
         let demoId = "demo-brownie-test"
@@ -837,7 +865,7 @@ final class SessionStore {
         } else {
             ingestEvent(event, ignoreEnabledToggle: true)
         }
-        showToast("已发送测试事件")
+        showToast("已发送本地模拟任务（仅 Brownie 内部演示）")
     }
 
     // MARK: - Formatting

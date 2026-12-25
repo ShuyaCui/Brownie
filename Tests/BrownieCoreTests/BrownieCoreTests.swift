@@ -354,9 +354,15 @@ final class BrownieCoreTests: XCTestCase {
         // Idempotent second install: Stop should still have exactly 2 entries (user + brownie).
         try HookConfigInstaller.installCodex(hookBinaryPath: binaryPath, configURL: configURL)
         let installedRoot = try loadJSON(configURL)
+        XCTAssertEqual(installedRoot["description"] as? String, "Brownie status companion")
         let installedHooks = installedRoot["hooks"] as? [String: Any]
-        let stopEntries = installedHooks?["Stop"] as? [Any]
+        let stopEntries = installedHooks?["Stop"] as? [[String: Any]]
         XCTAssertEqual(stopEntries?.count, 2)
+        let brownieStopHook = stopEntries?.last?["hooks"] as? [[String: Any]]
+        XCTAssertEqual(brownieStopHook?.first?["timeout"] as? Int, 5)
+        let sessionEndEntries = installedHooks?["SessionEnd"] as? [[String: Any]]
+        let brownieSessionEndHook = sessionEndEntries?.last?["hooks"] as? [[String: Any]]
+        XCTAssertEqual(brownieSessionEndHook?.first?["timeout"] as? Int, 3)
         XCTAssertEqual(installedRoot["otherKey"] as? Bool, true)
         XCTAssertNotNil(installedHooks?["CustomEvent"])
 
@@ -544,6 +550,136 @@ final class BrownieCoreTests: XCTestCase {
         stack.prune(keeping: ["B", "D"])
         XCTAssertEqual(stack.items, ["B", "D"])
         XCTAssertEqual(stack.top, "D")
+    }
+
+    // MARK: - DeepLinkBuilder & Backward Compatibility
+
+    func testDeepLinkBuilderAndClientAppDetection() throws {
+        // Codex Desktop UUID -> codex://threads/<uuid>
+        let codexURL = DeepLinkBuilder.resolveURL(
+            source: .codex,
+            sessionId: "0194f123-abcd-7000-8000-123456789abc",
+            targetApp: nil,
+            explicitURL: nil
+        )
+        XCTAssertEqual(codexURL?.absoluteString, "codex://threads/0194f123-abcd-7000-8000-123456789abc")
+
+        let codexExplicitAppURL = DeepLinkBuilder.resolveURL(
+            source: .codex,
+            sessionId: "thr_123",
+            targetApp: "com.openai.codex",
+            explicitURL: nil
+        )
+        XCTAssertEqual(codexExplicitAppURL?.absoluteString, "codex://threads/thr_123")
+
+        // Codex CLI inside terminal/IDE -> nil (falls back to activating terminal)
+        XCTAssertNil(
+            DeepLinkBuilder.resolveURL(
+                source: .codex,
+                sessionId: "0194f123-abcd-7000-8000-123456789abc",
+                targetApp: "Ghostty",
+                explicitURL: nil
+            )
+        )
+
+        // Fallback/demo IDs -> nil
+        XCTAssertNil(
+            DeepLinkBuilder.resolveURL(
+                source: .codex,
+                sessionId: "codex:/tmp/repo",
+                targetApp: nil,
+                explicitURL: nil
+            )
+        )
+        XCTAssertNil(
+            DeepLinkBuilder.resolveURL(
+                source: .codex,
+                sessionId: "demo-brownie-test",
+                targetApp: nil,
+                explicitURL: nil
+            )
+        )
+
+        // Explicit https URL returned verbatim (and disallowed schemes ignored)
+        let webURL = DeepLinkBuilder.resolveURL(
+            source: .antigravity,
+            sessionId: "ag-remote-1",
+            targetApp: nil,
+            explicitURL: "https://antigravity.google.com/r/abc?p=c%2F123"
+        )
+        XCTAssertEqual(webURL?.absoluteString, "https://antigravity.google.com/r/abc?p=c%2F123")
+
+        XCTAssertNil(
+            DeepLinkBuilder.resolveURL(
+                source: .antigravity,
+                sessionId: "ag-1",
+                targetApp: nil,
+                explicitURL: "file:///etc/passwd"
+            )
+        )
+
+        // Environment detection
+        XCTAssertEqual(DeepLinkBuilder.detectClientApp(fromEnvironment: ["TERM_PROGRAM": "ghostty"]), "Ghostty")
+        XCTAssertEqual(DeepLinkBuilder.detectClientApp(fromEnvironment: ["TERM_PROGRAM": "iTerm.app"]), "iTerm2")
+        XCTAssertEqual(DeepLinkBuilder.detectClientApp(fromEnvironment: ["TERM_PROGRAM": "WarpTerminal"]), "Warp")
+        XCTAssertEqual(DeepLinkBuilder.detectClientApp(fromEnvironment: ["TERM_PROGRAM": "Apple_Terminal"]), "Terminal")
+        XCTAssertEqual(DeepLinkBuilder.detectClientApp(fromEnvironment: ["TERM_PROGRAM": "vscode"]), "Visual Studio Code")
+        XCTAssertEqual(DeepLinkBuilder.detectClientApp(fromEnvironment: ["TERM_PROGRAM": "cursor"]), "Cursor")
+        XCTAssertEqual(DeepLinkBuilder.detectClientApp(fromEnvironment: ["LC_TERMINAL": "iTerm2"]), "iTerm2")
+        XCTAssertNil(DeepLinkBuilder.detectClientApp(fromEnvironment: [:]))
+        XCTAssertNil(DeepLinkBuilder.detectClientApp(fromEnvironment: ["TERM_PROGRAM": "unknown-term"]))
+
+        // HookNormalizer passes clientApp and extracts deepLinkURL
+        let payload = Data("""
+        {
+          "conversationId": "ag-cloud-1",
+          "lastUserInput": "Check remote build",
+          "conversation_url": "https://antigravity.google.com/r/devbox?p=c%2Fag-cloud-1"
+        }
+        """.utf8)
+        let normalized = HookNormalizer.normalize(
+            source: .antigravity,
+            eventName: "PreInvocation",
+            stdinData: payload,
+            clientApp: "Ghostty"
+        )
+        XCTAssertEqual(normalized?.clientApp, "Ghostty")
+        XCTAssertEqual(normalized?.deepLinkURL, "https://antigravity.google.com/r/devbox?p=c%2Fag-cloud-1")
+
+        // Backward-compatible Codable decode without clientApp / deepLinkURL
+        let legacyEventJSON = Data("""
+        {
+          "source": "codex",
+          "eventName": "Stop",
+          "sessionId": "legacy-1",
+          "status": "done",
+          "timestamp": 1700000000,
+          "shouldUpdateTitle": false
+        }
+        """.utf8)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        let decodedEvent = try decoder.decode(HookEvent.self, from: legacyEventJSON)
+        XCTAssertNil(decodedEvent.clientApp)
+        XCTAssertNil(decodedEvent.deepLinkURL)
+
+        let legacySessionJSON = Data("""
+        {
+          "id": "legacy-s1",
+          "source": "codex",
+          "title": "Old task",
+          "isTitleCustom": false,
+          "status": "done",
+          "startedAt": 1700000000,
+          "lastEventAt": 1700000005,
+          "diffFiles": [],
+          "totalAdded": 0,
+          "totalDeleted": 0,
+          "isArchived": false
+        }
+        """.utf8)
+        let decodedSession = try decoder.decode(SessionRecord.self, from: legacySessionJSON)
+        XCTAssertNil(decodedSession.deepLinkURL)
     }
 
     // MARK: - Test Helpers

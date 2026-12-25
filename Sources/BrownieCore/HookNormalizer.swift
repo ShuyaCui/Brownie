@@ -23,6 +23,7 @@ public enum HookNormalizer {
         source: AgentSource,
         eventName: String,
         stdinData: Data,
+        clientApp: String? = nil,
         now: Date = Date()
     ) -> HookEvent? {
         guard !stdinData.isEmpty,
@@ -33,17 +34,26 @@ public enum HookNormalizer {
 
         switch source {
         case .antigravity:
-            return normalizeAntigravity(eventName: eventName, json: json, now: now)
+            return normalizeAntigravity(eventName: eventName, json: json, clientApp: clientApp, now: now)
         case .codex:
-            return normalizeCodex(eventName: eventName, json: json, now: now)
+            return normalizeCodex(eventName: eventName, json: json, clientApp: clientApp, now: now)
         }
     }
 
     // MARK: - Antigravity (camelCase protojson)
 
+    private static let deepLinkKeys = [
+        "deep_link_url",
+        "deepLinkUrl",
+        "deepLinkURL",
+        "conversation_url",
+        "conversationUrl"
+    ]
+
     private static func normalizeAntigravity(
         eventName: String,
         json: [String: Any],
+        clientApp: String?,
         now: Date
     ) -> HookEvent? {
         let effectiveEvent = nonEmpty(eventName) ?? firstNonEmptyString(in: json, keys: ["hookEventName"])
@@ -55,6 +65,7 @@ public enum HookNormalizer {
         let cwd = firstNonEmptyString(in: json, keys: ["cwd"])
             ?? firstNonEmptyStringInArray(in: json, key: "workspacePaths")
         let promptText = firstNonEmptyString(in: json, keys: ["lastUserInput", "prompt"])
+        let deepLinkURL = firstNonEmptyString(in: json, keys: deepLinkKeys)
 
         let status: AgentStatus
         var shouldUpdateTitle = false
@@ -122,7 +133,9 @@ public enum HookNormalizer {
             summary: summary,
             status: status,
             timestamp: now,
-            shouldUpdateTitle: shouldUpdateTitle
+            shouldUpdateTitle: shouldUpdateTitle,
+            clientApp: nonEmpty(clientApp),
+            deepLinkURL: deepLinkURL
         )
     }
 
@@ -131,6 +144,7 @@ public enum HookNormalizer {
     private static func normalizeCodex(
         eventName: String,
         json: [String: Any],
+        clientApp: String?,
         now: Date
     ) -> HookEvent? {
         let effectiveEvent = nonEmpty(eventName)
@@ -152,6 +166,7 @@ public enum HookNormalizer {
             in: json,
             keys: ["last_assistant_message", "last-assistant-message", "lastAssistantMessage", "summary", "message"]
         )
+        let deepLinkURL = firstNonEmptyString(in: json, keys: deepLinkKeys)
 
         let status: AgentStatus
         var shouldUpdateTitle = false
@@ -202,7 +217,9 @@ public enum HookNormalizer {
             summary: summary,
             status: status,
             timestamp: now,
-            shouldUpdateTitle: shouldUpdateTitle
+            shouldUpdateTitle: shouldUpdateTitle,
+            clientApp: nonEmpty(clientApp),
+            deepLinkURL: deepLinkURL
         )
     }
 

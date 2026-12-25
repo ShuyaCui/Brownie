@@ -17,21 +17,52 @@ enum WindowFocuser {
         "visual studio code": ["com.microsoft.VSCode", "Visual Studio Code"]
     ]
 
+    enum FocusOutcome: Equatable {
+        case openedDeepLink(URL)
+        case activatedApp
+        case revealedInFinder
+        case none
+    }
+
     @MainActor
-    static func focus(targetApp: String?, source: AgentSource, cwd: String?) {
+    @discardableResult
+    static func focus(session: SessionRecord) -> FocusOutcome {
+        if let url = DeepLinkBuilder.resolveURL(
+            source: session.source,
+            sessionId: session.id,
+            targetApp: session.targetApp,
+            explicitURL: session.deepLinkURL
+        ) {
+            let scheme = url.scheme?.lowercased() ?? ""
+            let isWebURL = scheme == "http" || scheme == "https"
+            let hasHandler = isWebURL || (NSWorkspace.shared.urlForApplication(toOpen: url) != nil)
+            if hasHandler && NSWorkspace.shared.open(url) {
+                return .openedDeepLink(url)
+            }
+        }
+
+        return focus(targetApp: session.targetApp, source: session.source, cwd: session.cwd)
+    }
+
+    @MainActor
+    @discardableResult
+    static func focus(targetApp: String?, source: AgentSource, cwd: String?) -> FocusOutcome {
         let candidates = buildCandidates(targetApp: targetApp, source: source)
         let runningApps = NSWorkspace.shared.runningApplications
 
         if let match = findMatchingRunningApp(candidates: candidates, in: runningApps) {
             activate(match)
-            return
+            return .activatedApp
         }
 
         if let targetApp = sanitized(targetApp), launchApp(namedOrBundleID: targetApp) {
-            return
+            return .activatedApp
         }
 
-        revealInFinder(cwd: cwd)
+        if revealInFinder(cwd: cwd) {
+            return .revealedInFinder
+        }
+        return .none
     }
 
     // MARK: - Candidate Resolution
@@ -178,19 +209,20 @@ enum WindowFocuser {
     }
 
     @MainActor
-    private static func revealInFinder(cwd: String?) {
-        guard let rawPath = sanitized(cwd) else { return }
+    private static func revealInFinder(cwd: String?) -> Bool {
+        guard let rawPath = sanitized(cwd) else { return false }
         let expanded = (rawPath as NSString).expandingTildeInPath
         let fm = FileManager.default
 
         var targetURL = URL(fileURLWithPath: expanded)
         if !fm.fileExists(atPath: targetURL.path) {
             let parent = targetURL.deletingLastPathComponent()
-            guard fm.fileExists(atPath: parent.path) else { return }
+            guard fm.fileExists(atPath: parent.path) else { return false }
             targetURL = parent
         }
 
         NSWorkspace.shared.activateFileViewerSelecting([targetURL])
+        return true
     }
 
     private static func sanitized(_ value: String?) -> String? {

@@ -15,6 +15,7 @@ public enum HookConfigInstaller {
     private static let antigravityNamespace = "brownie"
     private static let hookMarker = "brownie-hook"
     private static let defaultTimeoutSeconds = 5
+    private static let codexSessionEndTimeoutSeconds = 3
 
     private static let antigravityEvents = ["PreInvocation", "PreToolUse", "PostToolUse", "Stop"]
     private static let codexEvents = ["UserPromptSubmit", "PermissionRequest", "PostToolUse", "Stop", "SessionEnd"]
@@ -29,7 +30,14 @@ public enum HookConfigInstaller {
     }
 
     public static var codexConfigURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser
+        if let rawCodexHome = ProcessInfo.processInfo.environment["CODEX_HOME"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawCodexHome.isEmpty {
+            let expanded = (rawCodexHome as NSString).expandingTildeInPath
+            return URL(fileURLWithPath: expanded, isDirectory: true)
+                .appendingPathComponent("hooks.json")
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".codex/hooks.json")
     }
 
@@ -128,18 +136,23 @@ public enum HookConfigInstaller {
         var root = try loadRootDictionary(from: configURL)
         try backupOnceIfNeeded(configURL: configURL)
 
+        if root["description"] == nil {
+            root["description"] = "Brownie status companion"
+        }
+
         var hooks = (root["hooks"] as? [String: Any]) ?? [:]
         let quoted = shellQuote(hookBinaryPath)
 
         for event in codexEvents {
             let existing = (hooks[event] as? [Any]) ?? []
             var filtered = stripBrownieEntries(from: existing)
+            let timeoutSeconds = (event == "SessionEnd") ? codexSessionEndTimeoutSeconds : defaultTimeoutSeconds
             let entry: [String: Any] = [
                 "hooks": [
                     [
                         "type": "command",
                         "command": "\(quoted) --source codex --event \(event)",
-                        "timeout": defaultTimeoutSeconds
+                        "timeout": timeoutSeconds
                     ]
                 ]
             ]

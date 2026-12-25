@@ -100,7 +100,14 @@ let effectiveEventName = eventName ?? ""
 let outputBytes = HookOutput.stdoutBytes(source: source, eventName: effectiveEventName)
 writeStdout(outputBytes)
 
-if let event = HookNormalizer.normalize(source: source, eventName: effectiveEventName, stdinData: stdinData) {
+let detectedClientApp = DeepLinkBuilder.detectClientApp(fromEnvironment: ProcessInfo.processInfo.environment)
+
+if let event = HookNormalizer.normalize(
+    source: source,
+    eventName: effectiveEventName,
+    stdinData: stdinData,
+    clientApp: detectedClientApp
+) {
     let sent = SocketClient.send(event: event, timeoutMs: 80)
     if !sent {
         debugLog("socket send failed for \(source.rawValue)/\(event.eventName)")
