@@ -84,7 +84,12 @@ public enum SocketClient {
         let effectiveTimeoutMs = max(1, timeoutMs)
         let deadlineMs = monotonicNowMs() + Int64(effectiveTimeoutMs)
 
-        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        #if canImport(Glibc)
+        let streamType = Int32(SOCK_STREAM.rawValue)
+        #else
+        let streamType = SOCK_STREAM
+        #endif
+        let fd = socket(AF_UNIX, streamType, 0)
         guard fd >= 0 else {
             return false
         }
