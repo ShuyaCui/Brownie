@@ -152,8 +152,9 @@ final class AppUpdater {
         do {
             try Self.writeSwapScript(to: scriptURL)
             let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/bin/bash")
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/nohup")
             process.arguments = [
+                "/bin/bash",
                 scriptURL.path,
                 String(ProcessInfo.processInfo.processIdentifier),
                 extractedAppURL.path,
@@ -309,6 +310,8 @@ final class AppUpdater {
             sleep 0.1
         done
 
+        /usr/bin/xattr -cr "$SRC_APP" 2>/dev/null || true
+
         rm -rf "$PREV_APP"
         if [ -e "$DST_APP" ]; then
             mv "$DST_APP" "$PREV_APP"
@@ -324,6 +327,8 @@ final class AppUpdater {
 
         rm -rf "$PREV_APP"
         rm -rf "$STAGING_DIR"
+        /usr/bin/codesign --force --deep --sign - "$DST_APP" 2>/dev/null || true
+        /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$DST_APP" 2>/dev/null || true
         /usr/bin/open -n "$DST_APP"
         """
         try Data(script.utf8).write(to: scriptURL, options: .atomic)

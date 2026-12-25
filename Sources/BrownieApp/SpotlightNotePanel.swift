@@ -111,6 +111,9 @@ final class SpotlightNotePanelController: NSObject, NSWindowDelegate {
             }
         )
         let hostingView = NSHostingView(rootView: rootView)
+        hostingView.sizingOptions = []
+        hostingView.translatesAutoresizingMaskIntoConstraints = true
+        hostingView.autoresizingMask = [.width, .height]
         hostingView.frame = NSRect(x: 0, y: 0, width: Self.panelWidth, height: Self.panelHeight)
         created.contentView = hostingView
 

@@ -46,6 +46,8 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
     private var didSetInitialPosition: Bool = false
     private var lastContentSize: CGSize = CGSize(width: 328, height: 180)
     private var isApplyingProgrammaticFrame: Bool = false
+    private var pendingTargetSize: CGSize? = nil
+    private var isResizeScheduled: Bool = false
 
     var isPanelVisible: Bool {
         panel?.isVisible == true
@@ -202,11 +204,34 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
     }
 
     func updatePanelSize(_ size: CGSize) {
-        guard size.width > 20, size.height > 20 else { return }
+        guard size.width.isFinite, size.height.isFinite, size.width > 20, size.height > 20 else {
+            return
+        }
         let targetW = min(max(ceil(size.width), 104), 360)
         let targetH = min(max(ceil(size.height), 36), 680)
-        lastContentSize = CGSize(width: targetW, height: targetH)
+        let targetSize = CGSize(width: targetW, height: targetH)
+        lastContentSize = targetSize
+        pendingTargetSize = targetSize
 
+        guard !isResizeScheduled else { return }
+        isResizeScheduled = true
+        DispatchQueue.main.async {
+            Task { @MainActor [weak self] in
+                self?.flushPendingPanelResize()
+            }
+        }
+    }
+
+    private func flushPendingPanelResize() {
+        isResizeScheduled = false
+        guard let targetSize = pendingTargetSize else { return }
+        pendingTargetSize = nil
+        applyPanelSize(targetSize)
+    }
+
+    private func applyPanelSize(_ targetSize: CGSize) {
+        let targetW = targetSize.width
+        let targetH = targetSize.height
         guard let panel else { return }
         let oldFrame = panel.frame
         guard abs(oldFrame.width - targetW) > 0.5 || abs(oldFrame.height - targetH) > 0.5 else {
@@ -232,10 +257,14 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
             }
         }
 
+        guard newX.isFinite, newY.isFinite, targetW.isFinite, targetH.isFinite else {
+            return
+        }
+
         let newFrame = NSRect(x: newX.rounded(), y: newY.rounded(), width: targetW, height: targetH)
         isApplyingProgrammaticFrame = true
         defer { isApplyingProgrammaticFrame = false }
-        panel.setFrame(newFrame, display: true)
+        panel.setFrame(newFrame, display: false)
         panel.invalidateShadow()
     }
 
@@ -273,8 +302,16 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
             return panel
         }
 
+        let initialSize: CGSize
+        if store.settings.isMiniCollapsed && store.settings.isFloatingPinned {
+            initialSize = CGSize(width: 120, height: 40)
+            lastContentSize = initialSize
+        } else {
+            initialSize = lastContentSize
+        }
+
         let created = KeyableNonActivatingPanel(
-            contentRect: NSRect(x: 0, y: 0, width: lastContentSize.width, height: lastContentSize.height),
+            contentRect: NSRect(x: 0, y: 0, width: initialSize.width, height: initialSize.height),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -304,7 +341,10 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
             }
         )
         let hostingView = NSHostingView(rootView: rootView)
-        hostingView.frame = NSRect(origin: .zero, size: lastContentSize)
+        hostingView.sizingOptions = []
+        hostingView.translatesAutoresizingMaskIntoConstraints = true
+        hostingView.autoresizingMask = [.width, .height]
+        hostingView.frame = NSRect(origin: .zero, size: initialSize)
         created.contentView = hostingView
 
         self.panel = created

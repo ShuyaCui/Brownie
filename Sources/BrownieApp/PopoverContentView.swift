@@ -56,10 +56,8 @@ struct PopoverContentView: View {
             }
         }
         .animation(.easeInOut(duration: 0.16), value: store.expandedId)
-        .animation(.easeInOut(duration: 0.16), value: store.showingSettings)
         .animation(.easeInOut(duration: 0.16), value: store.topReturnSession?.id)
         .animation(.easeInOut(duration: 0.16), value: store.statusMessage)
-        .animation(.easeInOut(duration: 0.16), value: store.settings.isMiniCollapsed)
         .animation(.easeInOut(duration: 0.16), value: store.updateState)
         .animation(.easeInOut(duration: 0.16), value: store.dismissedUpdateBuild)
     }
@@ -90,7 +88,10 @@ struct PopoverContentView: View {
 
             ZStack(alignment: .bottom) {
                 if store.showingSettings {
-                    SettingsView(store: store)
+                    ScrollView(.vertical, showsIndicators: true) {
+                        SettingsView(store: store)
+                    }
+                    .frame(height: Self.maxScrollHeight)
                 } else {
                     mainBody
                 }
@@ -107,6 +108,7 @@ struct PopoverContentView: View {
             footerBar
         }
         .frame(width: Self.popoverWidth)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     // MARK: - Mini Floating Pill
@@ -146,6 +148,7 @@ struct PopoverContentView: View {
         }
         .padding(.horizontal, 10)
         .frame(height: 40)
+        .fixedSize()
         .background(PanelDragArea(makeContextMenu: makeContextMenu))
         .contentShape(Rectangle())
         .onTapGesture(count: 2) {
@@ -499,7 +502,7 @@ struct PopoverContentView: View {
             ScrollView(.vertical, showsIndicators: true) {
                 sessionListStack(sessions: activeSessions, globalNotes: globalNotes)
             }
-            .frame(maxHeight: Self.maxScrollHeight)
+            .frame(height: Self.maxScrollHeight)
         } else {
             sessionListStack(sessions: activeSessions, globalNotes: globalNotes)
         }
