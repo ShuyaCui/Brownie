@@ -39,6 +39,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             store: store,
             onToggle: { button in
                 floatingPanelController.toggle(anchoredTo: button)
+            },
+            makeContextMenu: {
+                floatingPanelController.makeContextMenu()
             }
         )
         super.init()
@@ -84,6 +87,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 final class StatusBarController: NSObject {
     private let store: SessionStore
     private let onToggle: (NSStatusBarButton?) -> Void
+    private let makeContextMenu: () -> NSMenu
 
     private var statusItem: NSStatusItem?
     private var isStopped: Bool = false
@@ -92,9 +96,14 @@ final class StatusBarController: NSObject {
         statusItem?.button
     }
 
-    init(store: SessionStore, onToggle: @escaping (NSStatusBarButton?) -> Void) {
+    init(
+        store: SessionStore,
+        onToggle: @escaping (NSStatusBarButton?) -> Void,
+        makeContextMenu: @escaping () -> NSMenu
+    ) {
         self.store = store
         self.onToggle = onToggle
+        self.makeContextMenu = makeContextMenu
         super.init()
     }
 
@@ -108,7 +117,8 @@ final class StatusBarController: NSObject {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
             button.target = self
-            button.action = #selector(statusItemClicked)
+            button.action = #selector(statusItemClicked(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
             button.imagePosition = .imageLeading
             button.imageHugsTitle = true
         }
@@ -124,8 +134,16 @@ final class StatusBarController: NSObject {
         }
     }
 
-    @objc private func statusItemClicked() {
-        onToggle(statusItem?.button)
+    @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
+        let event = NSApplication.shared.currentEvent
+        let isRightClick = event?.type == .rightMouseUp
+            || (event?.type == .leftMouseUp && (event?.modifierFlags.contains(.control) == true))
+        if isRightClick {
+            let menu = makeContextMenu()
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+        } else {
+            onToggle(sender)
+        }
     }
 
     private func refreshAndObserve() {

@@ -1,19 +1,36 @@
 import AppKit
 import SwiftUI
 
-/// Native drag handle so the borderless floating panel drags smoothly across macOS 14–27.
+/// Native drag handle so the borderless floating panel drags smoothly across macOS 14–27
+/// and also responds to right-click / Control-click context menus.
 struct PanelDragArea: NSViewRepresentable {
+    var makeContextMenu: (() -> NSMenu)? = nil
+
     func makeNSView(context: Context) -> DragHandleNSView {
-        DragHandleNSView()
+        let view = DragHandleNSView()
+        view.makeContextMenu = makeContextMenu
+        return view
     }
 
-    func updateNSView(_ nsView: DragHandleNSView, context: Context) {}
+    func updateNSView(_ nsView: DragHandleNSView, context: Context) {
+        nsView.makeContextMenu = makeContextMenu
+    }
 
     final class DragHandleNSView: NSView {
+        var makeContextMenu: (() -> NSMenu)?
+
         override var mouseDownCanMoveWindow: Bool { true }
 
         override func mouseDown(with event: NSEvent) {
+            if event.modifierFlags.contains(.control), let menu = makeContextMenu?() {
+                NSMenu.popUpContextMenu(menu, with: event, for: self)
+                return
+            }
             window?.performDrag(with: event)
+        }
+
+        override func menu(for event: NSEvent) -> NSMenu? {
+            makeContextMenu?()
         }
     }
 }
@@ -29,6 +46,10 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
     private var didSetInitialPosition: Bool = false
     private var lastContentSize: CGSize = CGSize(width: 328, height: 180)
     private var isApplyingProgrammaticFrame: Bool = false
+
+    var isPanelVisible: Bool {
+        panel?.isVisible == true
+    }
 
     init(store: SessionStore, onOpenQuickNote: @escaping (String?) -> Void) {
         self.store = store
@@ -71,12 +92,88 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
 
     func resetPosition() {
         didSetInitialPosition = false
-        store.settings.floatingWindowX = nil
-        store.settings.floatingWindowY = nil
+        store.clearFloatingOrigin()
         let targetPanel = ensurePanel()
         placeTopRight(for: targetPanel)
         didSetInitialPosition = true
         show()
+    }
+
+    func makeContextMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        let visibilityItem = NSMenuItem(
+            title: isPanelVisible ? "隐藏浮窗" : "显示浮窗",
+            action: #selector(menuToggleVisibility),
+            keyEquivalent: ""
+        )
+        visibilityItem.target = self
+        menu.addItem(visibilityItem)
+
+        let miniItem = NSMenuItem(
+            title: store.settings.isMiniCollapsed ? "展开完整面板" : "收起为迷你浮标",
+            action: #selector(menuToggleMini),
+            keyEquivalent: ""
+        )
+        miniItem.target = self
+        menu.addItem(miniItem)
+
+        let pinItem = NSMenuItem(
+            title: "悬浮置顶（跨 App 显示）",
+            action: #selector(menuTogglePinned),
+            keyEquivalent: ""
+        )
+        pinItem.state = store.settings.isFloatingPinned ? .on : .off
+        pinItem.target = self
+        menu.addItem(pinItem)
+
+        let resetItem = NSMenuItem(
+            title: "重置浮窗位置",
+            action: #selector(menuResetPosition),
+            keyEquivalent: ""
+        )
+        resetItem.target = self
+        menu.addItem(resetItem)
+
+        menu.addItem(.separator())
+
+        let quitItem = NSMenuItem(
+            title: "退出 Brownie",
+            action: #selector(menuQuitApp),
+            keyEquivalent: ""
+        )
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        return menu
+    }
+
+    @objc private func menuToggleVisibility() {
+        if isPanelVisible {
+            hide()
+        } else {
+            show()
+        }
+    }
+
+    @objc private func menuToggleMini() {
+        store.toggleMiniCollapsed()
+        if !isPanelVisible {
+            show()
+        }
+    }
+
+    @objc private func menuTogglePinned() {
+        store.toggleFloatingPinned()
+    }
+
+    @objc private func menuResetPosition() {
+        resetPosition()
+    }
+
+    @objc private func menuQuitApp() {
+        NSApplication.shared.terminate(nil)
     }
 
     func updatePanelSize(_ size: CGSize) {
@@ -170,6 +267,15 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
             onOpenQuickNote: onOpenQuickNote,
             onPreferredSizeChange: { [weak self] size in
                 self?.updatePanelSize(size)
+            },
+            onHidePanel: { [weak self] in
+                self?.hide()
+            },
+            onResetPosition: { [weak self] in
+                self?.resetPosition()
+            },
+            makeContextMenu: { [weak self] in
+                self?.makeContextMenu() ?? NSMenu()
             }
         )
         let hostingView = NSHostingView(rootView: rootView)

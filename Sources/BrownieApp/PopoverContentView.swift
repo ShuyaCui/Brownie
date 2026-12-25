@@ -6,6 +6,9 @@ struct PopoverContentView: View {
     let store: SessionStore
     let onOpenQuickNote: (String?) -> Void
     var onPreferredSizeChange: (CGSize) -> Void = { _ in }
+    var onHidePanel: () -> Void = {}
+    var onResetPosition: () -> Void = {}
+    var makeContextMenu: (() -> NSMenu)? = nil
 
     @FocusState private var isRenameFieldFocused: Bool
 
@@ -34,6 +37,24 @@ struct PopoverContentView: View {
                     }
             }
         )
+        .contextMenu {
+            Button("隐藏浮窗") {
+                onHidePanel()
+            }
+            Button(store.settings.isMiniCollapsed ? "展开完整面板" : "收起为迷你浮标") {
+                store.toggleMiniCollapsed()
+            }
+            Button(store.settings.isFloatingPinned ? "取消悬浮置顶" : "开启悬浮置顶") {
+                store.toggleFloatingPinned()
+            }
+            Button("重置浮窗位置") {
+                onResetPosition()
+            }
+            Divider()
+            Button("退出 Brownie") {
+                NSApplication.shared.terminate(nil)
+            }
+        }
         .animation(.easeInOut(duration: 0.16), value: store.expandedId)
         .animation(.easeInOut(duration: 0.16), value: store.showingSettings)
         .animation(.easeInOut(duration: 0.16), value: store.topReturnSession?.id)
@@ -110,7 +131,7 @@ struct PopoverContentView: View {
         }
         .padding(.horizontal, 10)
         .frame(height: 40)
-        .background(PanelDragArea())
+        .background(PanelDragArea(makeContextMenu: makeContextMenu))
         .contentShape(Rectangle())
         .onTapGesture(count: 2) {
             store.toggleMiniCollapsed()
@@ -296,7 +317,7 @@ struct PopoverContentView: View {
         }
         .padding(.horizontal, 12)
         .frame(height: 44)
-        .background(PanelDragArea())
+        .background(PanelDragArea(makeContextMenu: makeContextMenu))
     }
 
     // MARK: - Conditional Return Strip

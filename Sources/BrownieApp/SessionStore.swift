@@ -686,6 +686,12 @@ final class SessionStore {
         persistState()
     }
 
+    func clearFloatingOrigin() {
+        settings.floatingWindowX = nil
+        settings.floatingWindowY = nil
+        persistState()
+    }
+
     func toggleBgm() {
         settings.bgmEnabled.toggle()
         if settings.bgmEnabled {
