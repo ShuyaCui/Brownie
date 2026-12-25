@@ -1,0 +1,20 @@
+name: macOS CI
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Print Swift version
+        run: swift --version
+      - name: Run unit tests
+        run: swift test
+      - name: Build release and bundle .app
+        run: ./Scripts/bundle_app.sh
+      - name: Smoke-test brownie-hook CLI contract
+        run: ./Scripts/demo_events.sh

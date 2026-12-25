@@ -152,7 +152,7 @@ public enum SocketClient {
                 if remainingMs(until: deadlineMs) <= 0 {
                     return false
                 }
-                let sent = send(fd, base.advanced(by: offset), total - offset, sendFlags)
+                let sent = posixSend(fd: fd, buffer: base.advanced(by: offset), length: total - offset, flags: sendFlags)
                 if sent > 0 {
                     offset += sent
                 } else if sent == 0 {
@@ -173,6 +173,16 @@ public enum SocketClient {
             }
             return true
         }
+    }
+
+    private static func posixSend(fd: Int32, buffer: UnsafeRawPointer, length: Int, flags: Int32) -> Int {
+        #if canImport(Darwin)
+        return Darwin.send(fd, buffer, length, flags)
+        #elseif canImport(Glibc)
+        return Glibc.send(fd, buffer, length, flags)
+        #else
+        return -1
+        #endif
     }
 
     private static func waitWritable(fd: Int32, deadlineMs: Int64) -> Bool {
