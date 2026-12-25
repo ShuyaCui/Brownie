@@ -43,6 +43,102 @@ public struct ResolvedConversationMetadata: Sendable, Equatable {
     }
 }
 
+public enum CodexRuntimeState: String, Sendable, Equatable {
+    case running
+    case waiting
+    case idle
+}
+
+public struct CodexRolloutStatus: Sendable, Equatable {
+    public let state: CodexRuntimeState
+    public let pendingCommand: String?
+    public let modificationDate: Date?
+    public let fileSize: UInt64
+
+    public init(
+        state: CodexRuntimeState,
+        pendingCommand: String? = nil,
+        modificationDate: Date? = nil,
+        fileSize: UInt64 = 0
+    ) {
+        self.state = state
+        self.pendingCommand = pendingCommand
+        self.modificationDate = modificationDate
+        self.fileSize = fileSize
+    }
+}
+
+public struct DiscoveredCodexThread: Sendable, Equatable {
+    public let sessionId: String
+    public let title: ResolvedConversationTitle?
+    public let cwd: String?
+    public let rolloutPath: String?
+    public let updatedAt: Date
+    public let runtimeState: CodexRuntimeState
+    public let pendingCommand: String?
+    public let rolloutModificationDate: Date?
+    public let rolloutFileSize: UInt64
+    public let isSubagent: Bool
+
+    public init(
+        sessionId: String,
+        title: ResolvedConversationTitle? = nil,
+        cwd: String? = nil,
+        rolloutPath: String? = nil,
+        updatedAt: Date,
+        runtimeState: CodexRuntimeState,
+        pendingCommand: String? = nil,
+        rolloutModificationDate: Date? = nil,
+        rolloutFileSize: UInt64 = 0,
+        isSubagent: Bool = false
+    ) {
+        self.sessionId = sessionId
+        self.title = title
+        self.cwd = cwd
+        self.rolloutPath = rolloutPath
+        self.updatedAt = updatedAt
+        self.runtimeState = runtimeState
+        self.pendingCommand = pendingCommand
+        self.rolloutModificationDate = rolloutModificationDate
+        self.rolloutFileSize = rolloutFileSize
+        self.isSubagent = isSubagent
+    }
+}
+
+public struct CodexStateDBThread: Sendable, Equatable {
+    public let sessionId: String
+    public let rolloutPath: String?
+    public let cwd: String?
+    public let updatedAt: Date
+    public let source: String?
+    public let threadSource: String?
+    public let attachedThreadParentId: String?
+    public let title: ResolvedConversationTitle?
+    public let isSubagent: Bool
+
+    public init(
+        sessionId: String,
+        rolloutPath: String? = nil,
+        cwd: String? = nil,
+        updatedAt: Date,
+        source: String? = nil,
+        threadSource: String? = nil,
+        attachedThreadParentId: String? = nil,
+        title: ResolvedConversationTitle? = nil,
+        isSubagent: Bool = false
+    ) {
+        self.sessionId = sessionId
+        self.rolloutPath = rolloutPath
+        self.cwd = cwd
+        self.updatedAt = updatedAt
+        self.source = source
+        self.threadSource = threadSource
+        self.attachedThreadParentId = attachedThreadParentId
+        self.title = title
+        self.isSubagent = isSubagent
+    }
+}
+
 public actor ConversationTitleResolver {
     private struct SessionIndexCacheEntry {
         let modificationDate: Date?
@@ -51,9 +147,17 @@ public actor ConversationTitleResolver {
         let titles: [String: String]
     }
 
+    private struct RolloutStatusCacheEntry {
+        let modificationDate: Date?
+        let fileSize: UInt64
+        let fileNumber: UInt64?
+        let status: CodexRolloutStatus?
+    }
+
     private let homeDirectory: URL
     private let environment: [String: String]
     private var sessionIndexCache: [String: SessionIndexCacheEntry] = [:]
+    private var rolloutStatusCache: [String: RolloutStatusCacheEntry] = [:]
 
     public init(
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
@@ -117,6 +221,199 @@ public actor ConversationTitleResolver {
             }
         }
         return results
+    }
+
+    public func discoverActiveCodexThreads(
+        now: Date = Date(),
+        trackedSessionIds: Set<String> = [],
+        maxDiscoveryAge: TimeInterval = 7200,
+        limit: Int = 30
+    ) -> [DiscoveredCodexThread] {
+        let codexHomes = Self.resolveCodexHomes(
+            environment: environment,
+            homeDirectory: homeDirectory
+        )
+
+        var sessionIndexTitles: [String: String] = [:]
+        for home in codexHomes {
+            let indexURL = home.appendingPathComponent("session_index.jsonl")
+            if let indexMap = loadCodexSessionIndex(at: indexURL) {
+                for (id, name) in indexMap where sessionIndexTitles[id] == nil {
+                    sessionIndexTitles[id] = name
+                }
+            }
+        }
+
+        struct Candidate {
+            let sessionId: String
+            let rolloutURL: URL
+            let cwd: String?
+            let dbTitle: ResolvedConversationTitle?
+            let dbUpdatedAt: Date
+            let isSubagent: Bool
+        }
+
+        let fm = FileManager.default
+        var candidatesById: [String: Candidate] = [:]
+        var skippedSubagentIds = Set<String>()
+        var knownRolloutPaths = Set<String>()
+
+        #if canImport(SQLite3)
+        let dbURLs = Self.discoverCodexStateDatabases(
+            codexHomes: codexHomes,
+            environment: environment,
+            homeDirectory: homeDirectory
+        )
+        if let newestDB = dbURLs.first {
+            let dbThreads = Self.queryRecentCodexThreads(
+                at: newestDB,
+                trackedSessionIds: trackedSessionIds,
+                limit: limit
+            )
+            for thread in dbThreads {
+                if thread.isSubagent {
+                    skippedSubagentIds.insert(thread.sessionId)
+                    if let rawPath = thread.rolloutPath?.trimmingCharacters(in: .whitespacesAndNewlines), !rawPath.isEmpty {
+                        let resolvedURL = Self.resolveRolloutURL(rawPath, codexHomes: codexHomes, homeDirectory: homeDirectory)
+                        knownRolloutPaths.insert(resolvedURL.standardizedFileURL.path)
+                    }
+                    continue
+                }
+                guard let rawPath = thread.rolloutPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !rawPath.isEmpty else {
+                    continue
+                }
+                let rolloutURL = Self.resolveRolloutURL(rawPath, codexHomes: codexHomes, homeDirectory: homeDirectory)
+                knownRolloutPaths.insert(rolloutURL.standardizedFileURL.path)
+                guard fm.fileExists(atPath: rolloutURL.path) else {
+                    continue
+                }
+                if candidatesById[thread.sessionId] == nil {
+                    candidatesById[thread.sessionId] = Candidate(
+                        sessionId: thread.sessionId,
+                        rolloutURL: rolloutURL,
+                        cwd: thread.cwd,
+                        dbTitle: thread.title,
+                        dbUpdatedAt: thread.updatedAt,
+                        isSubagent: false
+                    )
+                }
+            }
+        }
+        #endif
+
+        let recentRollouts = Self.scanRecentCodexRolloutFiles(
+            codexHomes: codexHomes,
+            now: now,
+            trackedSessionIds: trackedSessionIds,
+            maxDiscoveryAge: maxDiscoveryAge
+        )
+        for (rolloutURL, modDate) in recentRollouts {
+            let stdPath = rolloutURL.standardizedFileURL.path
+            if knownRolloutPaths.contains(stdPath) {
+                continue
+            }
+            let meta = Self.parseCodexRolloutMeta(from: rolloutURL)
+            guard let sessionId = meta.sessionId, !sessionId.isEmpty else {
+                continue
+            }
+            if skippedSubagentIds.contains(sessionId) || meta.isSubagent {
+                skippedSubagentIds.insert(sessionId)
+                knownRolloutPaths.insert(stdPath)
+                continue
+            }
+            knownRolloutPaths.insert(stdPath)
+            if candidatesById[sessionId] == nil {
+                candidatesById[sessionId] = Candidate(
+                    sessionId: sessionId,
+                    rolloutURL: rolloutURL,
+                    cwd: meta.cwd,
+                    dbTitle: nil,
+                    dbUpdatedAt: modDate,
+                    isSubagent: false
+                )
+            }
+        }
+
+        var discovered: [DiscoveredCodexThread] = []
+        discovered.reserveCapacity(candidatesById.count)
+
+        for candidate in candidatesById.values where !candidate.isSubagent {
+            let isTracked = trackedSessionIds.contains(candidate.sessionId)
+            guard let rolloutStatus = cachedCodexRolloutStatus(at: candidate.rolloutURL) else {
+                continue
+            }
+
+            let effectiveUpdatedAt = max(candidate.dbUpdatedAt, rolloutStatus.modificationDate ?? .distantPast)
+            if !isTracked && now.timeIntervalSince(effectiveUpdatedAt) > maxDiscoveryAge {
+                continue
+            }
+            if rolloutStatus.state == .idle && !isTracked {
+                continue
+            }
+
+            let resolvedTitle: ResolvedConversationTitle?
+            if let indexed = sessionIndexTitles[candidate.sessionId] {
+                resolvedTitle = ResolvedConversationTitle(title: indexed, source: .canonical)
+            } else if let dbTitle = candidate.dbTitle {
+                resolvedTitle = dbTitle
+            } else {
+                resolvedTitle = Self.parseCodexRolloutTitle(from: candidate.rolloutURL)
+            }
+
+            discovered.append(
+                DiscoveredCodexThread(
+                    sessionId: candidate.sessionId,
+                    title: resolvedTitle,
+                    cwd: candidate.cwd,
+                    rolloutPath: candidate.rolloutURL.path,
+                    updatedAt: effectiveUpdatedAt,
+                    runtimeState: rolloutStatus.state,
+                    pendingCommand: rolloutStatus.pendingCommand,
+                    rolloutModificationDate: rolloutStatus.modificationDate,
+                    rolloutFileSize: rolloutStatus.fileSize,
+                    isSubagent: false
+                )
+            )
+        }
+
+        discovered.sort { lhs, rhs in
+            if lhs.updatedAt != rhs.updatedAt {
+                return lhs.updatedAt > rhs.updatedAt
+            }
+            return lhs.sessionId < rhs.sessionId
+        }
+        return discovered
+    }
+
+    private func cachedCodexRolloutStatus(at fileURL: URL) -> CodexRolloutStatus? {
+        let path = fileURL.path
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: path),
+              let attrs = try? fm.attributesOfItem(atPath: path) else {
+            rolloutStatusCache.removeValue(forKey: path)
+            return nil
+        }
+
+        let modDate = attrs[.modificationDate] as? Date
+        let fileSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        let fileNumber = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value
+
+        if let cached = rolloutStatusCache[path],
+           cached.modificationDate == modDate,
+           cached.fileSize == fileSize,
+           cached.fileNumber == fileNumber {
+            return cached.status
+        }
+
+        let computed = Self.inspectCodexRolloutStatus(at: fileURL, modificationDate: modDate, fileSize: fileSize)
+        rolloutStatusCache[path] = RolloutStatusCacheEntry(
+            modificationDate: modDate,
+            fileSize: fileSize,
+            fileNumber: fileNumber,
+            status: computed
+        )
+        return computed
     }
 
     // MARK: - Codex Resolution
@@ -579,6 +876,405 @@ public actor ConversationTitleResolver {
         return nil
     }
 
+    // MARK: - Codex Live Rollout Inspection (Cross-Platform)
+
+    private static let codexTailInitialBytes = 262_144
+    private static let codexTailRetryBytes = 1_048_576
+
+    private static let codexTerminalEventTypes: Set<String> = [
+        "task_complete",
+        "turn_complete",
+        "turn_aborted",
+        "shutdown_complete",
+        "session_end"
+    ]
+
+    private static let codexTerminalTopTypes: Set<String> = [
+        "task_complete",
+        "turn_complete",
+        "turn_aborted"
+    ]
+
+    private static let codexWaitingEventTypes: Set<String> = [
+        "exec_approval_request",
+        "apply_patch_approval_request",
+        "request_user_input",
+        "elicitation_request"
+    ]
+
+    private static let codexRunningEventTypes: Set<String> = [
+        "task_started",
+        "turn_started",
+        "user_message",
+        "agent_reasoning",
+        "agent_reasoning_delta",
+        "agent_reasoning_section_break",
+        "agent_message",
+        "exec_command_begin",
+        "exec_command_end",
+        "exec_command_output_delta",
+        "mcp_tool_call_begin",
+        "mcp_tool_call_end",
+        "patch_apply_begin",
+        "patch_apply_end",
+        "web_search_begin",
+        "web_search_end",
+        "item_started",
+        "item_completed",
+        "raw_response_completed",
+        "collab_agent_spawn_begin",
+        "collab_agent_spawn_end",
+        "collab_waiting_begin",
+        "collab_waiting_end"
+    ]
+
+    private static let codexRunningResponseItemTypes: Set<String> = [
+        "function_call",
+        "function_call_output",
+        "custom_tool_call",
+        "custom_tool_call_output",
+        "local_shell_call",
+        "web_search_call",
+        "mcp_tool_call",
+        "reasoning"
+    ]
+
+    public static func isCodexSubagent(
+        source: String?,
+        threadSource: String? = nil,
+        attachedThreadParentId: String? = nil
+    ) -> Bool {
+        if let parent = attachedThreadParentId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !parent.isEmpty {
+            return true
+        }
+        if let source, source.lowercased().contains("subagent") {
+            return true
+        }
+        if let threadSource, threadSource.lowercased().contains("subagent") {
+            return true
+        }
+        return false
+    }
+
+    public static func inspectCodexRolloutStatus(at fileURL: URL) -> CodexRolloutStatus? {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path)
+        let modDate = attrs?[.modificationDate] as? Date
+        let fileSize = (attrs?[.size] as? NSNumber)?.uint64Value ?? 0
+        return inspectCodexRolloutStatus(at: fileURL, modificationDate: modDate, fileSize: fileSize)
+    }
+
+    private static func inspectCodexRolloutStatus(
+        at fileURL: URL,
+        modificationDate: Date?,
+        fileSize: UInt64
+    ) -> CodexRolloutStatus? {
+        guard let initialTail = readTail(of: fileURL, maxBytes: codexTailInitialBytes) else {
+            return nil
+        }
+
+        let initialParsed = parseCodexRolloutStatusDetailed(
+            fromTailData: initialTail.data,
+            startsMidLine: initialTail.startsMidLine
+        )
+        if let result = initialParsed.status {
+            return CodexRolloutStatus(
+                state: result.state,
+                pendingCommand: result.pendingCommand,
+                modificationDate: modificationDate,
+                fileSize: max(fileSize, initialTail.fileSize)
+            )
+        }
+
+        if initialTail.fileSize > UInt64(codexTailInitialBytes) && initialParsed.validJSONCount == 0 {
+            guard let retryTail = readTail(of: fileURL, maxBytes: codexTailRetryBytes) else {
+                return nil
+            }
+            if let retryResult = parseCodexRolloutStatus(
+                fromTailData: retryTail.data,
+                startsMidLine: retryTail.startsMidLine
+            ) {
+                return CodexRolloutStatus(
+                    state: retryResult.state,
+                    pendingCommand: retryResult.pendingCommand,
+                    modificationDate: modificationDate,
+                    fileSize: max(fileSize, retryTail.fileSize)
+                )
+            }
+        }
+
+        return nil
+    }
+
+    public static func parseCodexRolloutStatus(
+        fromTailData data: Data,
+        startsMidLine: Bool
+    ) -> (state: CodexRuntimeState, pendingCommand: String?)? {
+        parseCodexRolloutStatusDetailed(fromTailData: data, startsMidLine: startsMidLine).status
+    }
+
+    private static func parseCodexRolloutStatusDetailed(
+        fromTailData data: Data,
+        startsMidLine: Bool
+    ) -> (status: (state: CodexRuntimeState, pendingCommand: String?)?, validJSONCount: Int) {
+        guard !data.isEmpty else {
+            return (nil, 0)
+        }
+
+        let slice: Data
+        if startsMidLine {
+            guard let newlineIndex = data.firstIndex(of: 0x0A) else {
+                return (nil, 0)
+            }
+            let afterNewline = data.index(after: newlineIndex)
+            slice = data[afterNewline...]
+        } else {
+            slice = data
+        }
+
+        let text = String(decoding: slice, as: UTF8.self)
+        let lines = text.split(whereSeparator: { $0 == "\n" || $0 == "\r" })
+        var validJSONCount = 0
+
+        for rawLine in lines.reversed() {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty,
+                  let lineData = line.data(using: .utf8),
+                  let obj = (try? JSONSerialization.jsonObject(with: lineData)) as? [String: Any] else {
+                continue
+            }
+            validJSONCount += 1
+
+            let topType = (obj["type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let payload = obj["payload"] as? [String: Any]
+            let payloadType = (payload?["type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            if topType == "event_msg", let payloadType, codexTerminalEventTypes.contains(payloadType) {
+                return ((.idle, nil), validJSONCount)
+            }
+            if let topType, codexTerminalTopTypes.contains(topType) {
+                return ((.idle, nil), validJSONCount)
+            }
+
+            if topType == "event_msg", let payloadType, codexWaitingEventTypes.contains(payloadType) {
+                let pending = payload.flatMap { extractCodexPendingCommand(from: $0) }
+                return ((.waiting, pending), validJSONCount)
+            }
+
+            if topType == "event_msg", let payloadType, codexRunningEventTypes.contains(payloadType) {
+                return ((.running, nil), validJSONCount)
+            }
+
+            if topType == "response_item", let payloadType {
+                if codexRunningResponseItemTypes.contains(payloadType) {
+                    return ((.running, nil), validJSONCount)
+                }
+                if payloadType == "message" {
+                    let role = (payload?["role"] as? String)?.lowercased()
+                    if role == "assistant" {
+                        return ((.running, nil), validJSONCount)
+                    }
+                    if role == "user",
+                       let content = extractCodexMessageText(from: payload?["content"]),
+                       TaskTitleExtractor.extractFromPromptOnly(content, maxLength: 40) != nil {
+                        return ((.running, nil), validJSONCount)
+                    }
+                }
+            }
+        }
+
+        return (nil, validJSONCount)
+    }
+
+    private static func extractCodexPendingCommand(from payload: [String: Any]) -> String? {
+        for key in ["command", "cmd"] {
+            if let str = payload[key] as? String {
+                let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    return trimmed
+                }
+            } else if let parts = payload[key] as? [Any] {
+                let joined = parts.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " ")
+                if !joined.isEmpty {
+                    return joined
+                }
+            }
+        }
+        return firstNonEmptyString(in: payload, keys: ["question", "reason", "message", "prompt"])
+    }
+
+    private static func parseCodexRolloutMeta(from fileURL: URL) -> (sessionId: String?, cwd: String?, isSubagent: Bool) {
+        var sessionId: String?
+        var cwd: String?
+        var isSubagent = false
+
+        if let prefixData = readPrefix(of: fileURL, maxBytes: 32_768) {
+            let text = String(decoding: prefixData, as: UTF8.self)
+            for rawLine in text.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
+                let line = rawLine.trimmingCharacters(in: .whitespaces)
+                guard !line.isEmpty,
+                      let lineData = line.data(using: .utf8),
+                      let obj = (try? JSONSerialization.jsonObject(with: lineData)) as? [String: Any] else {
+                    continue
+                }
+                guard (obj["type"] as? String) == "session_meta",
+                      let payload = obj["payload"] as? [String: Any] else {
+                    continue
+                }
+                sessionId = firstNonEmptyString(in: payload, keys: ["id", "session_id", "thread_id"])
+                cwd = firstNonEmptyString(in: payload, keys: ["cwd", "working_directory"])
+                let parentId = firstNonEmptyString(in: payload, keys: ["parent_thread_id", "parentThreadId", "attached_thread_parent_id"])
+                if parentId != nil {
+                    isSubagent = true
+                }
+                if let sourceDict = payload["source"] as? [String: Any], sourceDict["subagent"] != nil {
+                    isSubagent = true
+                } else if let sourceStr = payload["source"] as? String, sourceStr.lowercased().contains("subagent") {
+                    isSubagent = true
+                }
+                if let threadSourceStr = payload["thread_source"] as? String,
+                   threadSourceStr.lowercased().contains("subagent") {
+                    isSubagent = true
+                }
+                break
+            }
+        }
+
+        if sessionId == nil {
+            sessionId = extractTrailingUUID(fromFilename: fileURL.lastPathComponent)
+        }
+        return (sessionId, cwd, isSubagent)
+    }
+
+    private static func extractTrailingUUID(fromFilename filename: String) -> String? {
+        guard filename.hasSuffix(".jsonl") else { return nil }
+        let stem = String(filename.dropLast(".jsonl".count))
+        guard stem.count >= 36 else { return nil }
+        let suffix = String(stem.suffix(36))
+        guard UUID(uuidString: suffix) != nil else { return nil }
+        return suffix
+    }
+
+    private static func resolveRolloutURL(_ rawPath: String, codexHomes: [URL], homeDirectory: URL) -> URL {
+        let expanded = expandTilde(rawPath, homeDirectory: homeDirectory)
+        if expanded.hasPrefix("/") {
+            return URL(fileURLWithPath: expanded)
+        }
+        let fm = FileManager.default
+        for home in codexHomes {
+            let candidate = home.appendingPathComponent(expanded)
+            if fm.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+        }
+        if let firstHome = codexHomes.first {
+            return firstHome.appendingPathComponent(expanded)
+        }
+        return URL(fileURLWithPath: expanded)
+    }
+
+    private static func scanRecentCodexRolloutFiles(
+        codexHomes: [URL],
+        now: Date,
+        trackedSessionIds: Set<String>,
+        maxDiscoveryAge: TimeInterval
+    ) -> [(url: URL, modificationDate: Date)] {
+        let fm = FileManager.default
+        let dayDirs = recentSessionDateComponents(now: now)
+        var seenPaths = Set<String>()
+        var results: [(url: URL, modificationDate: Date)] = []
+
+        for home in codexHomes {
+            let sessionsRoot = home.appendingPathComponent("sessions", isDirectory: true)
+            for parts in dayDirs {
+                let dayDir = sessionsRoot
+                    .appendingPathComponent(parts.year, isDirectory: true)
+                    .appendingPathComponent(parts.month, isDirectory: true)
+                    .appendingPathComponent(parts.day, isDirectory: true)
+                guard let fileNames = try? fm.contentsOfDirectory(atPath: dayDir.path) else {
+                    continue
+                }
+                for name in fileNames where name.hasPrefix("rollout-") && name.hasSuffix(".jsonl") {
+                    let fileURL = dayDir.appendingPathComponent(name)
+                    let stdPath = fileURL.standardizedFileURL.path
+                    guard seenPaths.insert(stdPath).inserted else {
+                        continue
+                    }
+                    guard let attrs = try? fm.attributesOfItem(atPath: fileURL.path),
+                          let modDate = attrs[.modificationDate] as? Date else {
+                        continue
+                    }
+                    let isFresh = now.timeIntervalSince(modDate) <= maxDiscoveryAge
+                    let matchesTracked = trackedSessionIds.contains(where: { name.contains($0) })
+                    if isFresh || matchesTracked {
+                        results.append((url: fileURL, modificationDate: modDate))
+                    }
+                }
+            }
+        }
+
+        results.sort { $0.modificationDate > $1.modificationDate }
+        return results
+    }
+
+    private static func recentSessionDateComponents(now: Date) -> [(year: String, month: String, day: String)] {
+        var calendars: [Calendar] = [Calendar.current]
+        var utcCalendar = Calendar(identifier: .gregorian)
+        utcCalendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .current
+        calendars.append(utcCalendar)
+
+        let offsets: [TimeInterval] = [0, -86_400]
+        var seen = Set<String>()
+        var results: [(year: String, month: String, day: String)] = []
+
+        for cal in calendars {
+            for offset in offsets {
+                let target = now.addingTimeInterval(offset)
+                let comps = cal.dateComponents([.year, .month, .day], from: target)
+                guard let y = comps.year, let m = comps.month, let d = comps.day else { continue }
+                let ys = String(format: "%04d", y)
+                let ms = String(format: "%02d", m)
+                let ds = String(format: "%02d", d)
+                let key = "\(ys)-\(ms)-\(ds)"
+                if seen.insert(key).inserted {
+                    results.append((year: ys, month: ms, day: ds))
+                }
+            }
+        }
+
+        return results
+    }
+
+    private static func readTail(
+        of fileURL: URL,
+        maxBytes: Int
+    ) -> (data: Data, startsMidLine: Bool, fileSize: UInt64)? {
+        guard maxBytes > 0, let handle = try? FileHandle(forReadingFrom: fileURL) else {
+            return nil
+        }
+        defer {
+            try? handle.close()
+        }
+        guard let fileSize = try? handle.seekToEnd() else {
+            return nil
+        }
+        guard fileSize > 0 else {
+            return (Data(), false, 0)
+        }
+        let maxBytesU64 = UInt64(maxBytes)
+        let start = fileSize > maxBytesU64 ? fileSize - maxBytesU64 : 0
+        let count = Int(fileSize - start)
+        do {
+            try handle.seek(toOffset: start)
+            let data = try handle.read(upToCount: count) ?? Data()
+            return (data, start > 0, fileSize)
+        } catch {
+            return nil
+        }
+    }
+
     // MARK: - Path Discovery Helpers
 
     public static func resolveCodexHomes(
@@ -863,55 +1559,257 @@ public actor ConversationTitleResolver {
         return rawPromptPrefixes.contains { lower.hasPrefix($0.lowercased()) }
     }
 
+    private static func tableColumns(in db: OpaquePointer, table: String) -> Set<String> {
+        var stmt: OpaquePointer?
+        let sql = "PRAGMA table_info(\(table));"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let prepared = stmt else {
+            if let stmt { sqlite3_finalize(stmt) }
+            return []
+        }
+        defer { sqlite3_finalize(prepared) }
+
+        var cols = Set<String>()
+        while sqlite3_step(prepared) == SQLITE_ROW {
+            if let colName = columnString(prepared, index: 1) {
+                cols.insert(colName)
+            }
+        }
+        return cols
+    }
+
+    private static func columnTimestampSeconds(_ stmt: OpaquePointer, index: Int32) -> TimeInterval? {
+        let colType = sqlite3_column_type(stmt, index)
+        guard colType != SQLITE_NULL else {
+            return nil
+        }
+        let rawValue: Double
+        if colType == SQLITE_INTEGER {
+            rawValue = Double(sqlite3_column_int64(stmt, index))
+        } else if colType == SQLITE_FLOAT {
+            rawValue = sqlite3_column_double(stmt, index)
+        } else if let text = columnString(stmt, index: index), let parsed = Double(text) {
+            rawValue = parsed
+        } else {
+            return nil
+        }
+        guard rawValue > 0 else {
+            return nil
+        }
+        if rawValue > 1_000_000_000_000 {
+            return rawValue / 1000.0
+        }
+        return rawValue
+    }
+
+    private static func resolveCodexDBTitle(
+        name: String?,
+        title: String?,
+        preview: String?,
+        firstUserMessage: String?
+    ) -> ResolvedConversationTitle? {
+        if let name, let cleaned = TaskTitleExtractor.cleanConversationTitle(name) {
+            return ResolvedConversationTitle(title: cleaned, source: .canonical)
+        }
+        if let title {
+            if looksLikeRawPrompt(title, firstUserMessage: firstUserMessage) {
+                if let promptTitle = TaskTitleExtractor.extractFromPromptOnly(title, maxLength: 40) {
+                    return ResolvedConversationTitle(title: promptTitle, source: .prompt)
+                }
+            } else if let cleaned = TaskTitleExtractor.cleanConversationTitle(title) {
+                return ResolvedConversationTitle(title: cleaned, source: .canonical)
+            }
+        }
+        if let preview {
+            if looksLikeRawPrompt(preview, firstUserMessage: firstUserMessage) {
+                if let promptTitle = TaskTitleExtractor.extractFromPromptOnly(preview, maxLength: 40) {
+                    return ResolvedConversationTitle(title: promptTitle, source: .prompt)
+                }
+            } else if let cleaned = TaskTitleExtractor.cleanConversationTitle(preview) {
+                return ResolvedConversationTitle(title: cleaned, source: .canonical)
+            }
+        }
+        if let firstUserMessage,
+           let promptTitle = TaskTitleExtractor.extractFromPromptOnly(firstUserMessage, maxLength: 40) {
+            return ResolvedConversationTitle(title: promptTitle, source: .prompt)
+        }
+        return nil
+    }
+
     public static func queryCodexStateDatabase(at dbURL: URL, sessionId: String) -> ResolvedConversationTitle? {
         guard let db = openReadOnlySQLite(at: dbURL) else {
             return nil
         }
         defer { sqlite3_close(db) }
 
-        var rawTitle: String?
-        var rawFirstMsg: String?
+        let available = tableColumns(in: db, table: "threads")
+        guard available.contains("id") else {
+            return nil
+        }
+
+        let desired = ["name", "title", "preview", "first_user_message"]
+        let selected = desired.filter { available.contains($0) }
+        guard !selected.isEmpty else {
+            return nil
+        }
+
+        let indexByCol = Dictionary(uniqueKeysWithValues: selected.enumerated().map { ($0.element, Int32($0.offset)) })
+        let sql = "SELECT \(selected.joined(separator: ", ")) FROM threads WHERE id = ? LIMIT 1;"
 
         var stmt: OpaquePointer?
-        let withFirstMsgSQL = "SELECT title, first_user_message FROM threads WHERE id = ? LIMIT 1;"
-        if sqlite3_prepare_v2(db, withFirstMsgSQL, -1, &stmt, nil) == SQLITE_OK, let prepared = stmt {
-            defer { sqlite3_finalize(prepared) }
-            sqlite3_bind_text(prepared, 1, sessionId, -1, sqliteTransient)
-            if sqlite3_step(prepared) == SQLITE_ROW {
-                rawTitle = columnString(prepared, index: 0)
-                rawFirstMsg = columnString(prepared, index: 1)
-            }
-        } else {
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let prepared = stmt else {
             if let stmt { sqlite3_finalize(stmt) }
-            var fallbackStmt: OpaquePointer?
-            let titleOnlySQL = "SELECT title FROM threads WHERE id = ? LIMIT 1;"
-            if sqlite3_prepare_v2(db, titleOnlySQL, -1, &fallbackStmt, nil) == SQLITE_OK, let prepared = fallbackStmt {
+            return nil
+        }
+        defer { sqlite3_finalize(prepared) }
+
+        sqlite3_bind_text(prepared, 1, sessionId, -1, sqliteTransient)
+        guard sqlite3_step(prepared) == SQLITE_ROW else {
+            return nil
+        }
+
+        let name = indexByCol["name"].flatMap { columnString(prepared, index: $0) }
+        let title = indexByCol["title"].flatMap { columnString(prepared, index: $0) }
+        let preview = indexByCol["preview"].flatMap { columnString(prepared, index: $0) }
+        let firstMsg = indexByCol["first_user_message"].flatMap { columnString(prepared, index: $0) }
+        return resolveCodexDBTitle(name: name, title: title, preview: preview, firstUserMessage: firstMsg)
+    }
+
+    public static func queryRecentCodexThreads(
+        at dbURL: URL,
+        trackedSessionIds: Set<String> = [],
+        limit: Int = 30
+    ) -> [CodexStateDBThread] {
+        guard let db = openReadOnlySQLite(at: dbURL) else {
+            return []
+        }
+        defer { sqlite3_close(db) }
+
+        let available = tableColumns(in: db, table: "threads")
+        guard available.contains("id") else {
+            return []
+        }
+
+        let desired = [
+            "id",
+            "rollout_path",
+            "updated_at",
+            "updated_at_ms",
+            "source",
+            "thread_source",
+            "cwd",
+            "name",
+            "title",
+            "preview",
+            "first_user_message",
+            "archived",
+            "attached_thread_parent_id"
+        ]
+        let selected = desired.filter { available.contains($0) }
+        let indexByCol = Dictionary(uniqueKeysWithValues: selected.enumerated().map { ($0.element, Int32($0.offset)) })
+        let selectList = selected.joined(separator: ", ")
+
+        let hasArchived = available.contains("archived")
+        let whereClause = hasArchived ? "WHERE COALESCE(archived, 0) = 0" : ""
+        let orderClause: String
+        if available.contains("updated_at_ms") {
+            orderClause = "ORDER BY updated_at_ms DESC"
+        } else if available.contains("updated_at") {
+            orderClause = "ORDER BY updated_at DESC"
+        } else {
+            orderClause = ""
+        }
+
+        func readThread(from stmt: OpaquePointer) -> CodexStateDBThread? {
+            guard let idIdx = indexByCol["id"],
+                  let id = columnString(stmt, index: idIdx) else {
+                return nil
+            }
+            if let archivedIdx = indexByCol["archived"],
+               sqlite3_column_type(stmt, archivedIdx) != SQLITE_NULL,
+               sqlite3_column_int(stmt, archivedIdx) != 0 {
+                return nil
+            }
+
+            let rolloutPath = indexByCol["rollout_path"].flatMap { columnString(stmt, index: $0) }
+            let cwd = indexByCol["cwd"].flatMap { columnString(stmt, index: $0) }
+            let source = indexByCol["source"].flatMap { columnString(stmt, index: $0) }
+            let threadSource = indexByCol["thread_source"].flatMap { columnString(stmt, index: $0) }
+            let parentId = indexByCol["attached_thread_parent_id"].flatMap { columnString(stmt, index: $0) }
+            let name = indexByCol["name"].flatMap { columnString(stmt, index: $0) }
+            let title = indexByCol["title"].flatMap { columnString(stmt, index: $0) }
+            let preview = indexByCol["preview"].flatMap { columnString(stmt, index: $0) }
+            let firstMsg = indexByCol["first_user_message"].flatMap { columnString(stmt, index: $0) }
+
+            let updatedSec = indexByCol["updated_at"].flatMap { columnTimestampSeconds(stmt, index: $0) } ?? 0
+            let updatedMsSec = indexByCol["updated_at_ms"].flatMap { columnTimestampSeconds(stmt, index: $0) } ?? 0
+            let bestEpoch = max(updatedSec, updatedMsSec)
+            let updatedAt = bestEpoch > 0 ? Date(timeIntervalSince1970: bestEpoch) : .distantPast
+
+            let resolvedTitle = resolveCodexDBTitle(
+                name: name,
+                title: title,
+                preview: preview,
+                firstUserMessage: firstMsg
+            )
+            let subagent = isCodexSubagent(
+                source: source,
+                threadSource: threadSource,
+                attachedThreadParentId: parentId
+            )
+
+            return CodexStateDBThread(
+                sessionId: id,
+                rolloutPath: rolloutPath,
+                cwd: cwd,
+                updatedAt: updatedAt,
+                source: source,
+                threadSource: threadSource,
+                attachedThreadParentId: parentId,
+                title: resolvedTitle,
+                isSubagent: subagent
+            )
+        }
+
+        var results: [CodexStateDBThread] = []
+        var seenIds = Set<String>()
+
+        let clampedLimit = max(1, limit)
+        let mainSQL = "SELECT \(selectList) FROM threads \(whereClause) \(orderClause) LIMIT ?;"
+        var mainStmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, mainSQL, -1, &mainStmt, nil) == SQLITE_OK, let prepared = mainStmt {
+            defer { sqlite3_finalize(prepared) }
+            sqlite3_bind_int(prepared, 1, Int32(clampedLimit))
+            while sqlite3_step(prepared) == SQLITE_ROW {
+                if let thread = readThread(from: prepared), seenIds.insert(thread.sessionId).inserted {
+                    results.append(thread)
+                }
+            }
+        } else if let mainStmt {
+            sqlite3_finalize(mainStmt)
+        }
+
+        let missingTracked = trackedSessionIds.subtracting(seenIds)
+        if !missingTracked.isEmpty {
+            let trackedSQL = "SELECT \(selectList) FROM threads WHERE id = ? LIMIT 1;"
+            var trackedStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, trackedSQL, -1, &trackedStmt, nil) == SQLITE_OK, let prepared = trackedStmt {
                 defer { sqlite3_finalize(prepared) }
-                sqlite3_bind_text(prepared, 1, sessionId, -1, sqliteTransient)
-                if sqlite3_step(prepared) == SQLITE_ROW {
-                    rawTitle = columnString(prepared, index: 0)
+                for id in missingTracked {
+                    sqlite3_reset(prepared)
+                    sqlite3_clear_bindings(prepared)
+                    sqlite3_bind_text(prepared, 1, id, -1, sqliteTransient)
+                    if sqlite3_step(prepared) == SQLITE_ROW,
+                       let thread = readThread(from: prepared),
+                       seenIds.insert(thread.sessionId).inserted {
+                        results.append(thread)
+                    }
                 }
-            } else if let fallbackStmt {
-                sqlite3_finalize(fallbackStmt)
+            } else if let trackedStmt {
+                sqlite3_finalize(trackedStmt)
             }
         }
 
-        if let rawTitle {
-            if looksLikeRawPrompt(rawTitle, firstUserMessage: rawFirstMsg) {
-                if let promptTitle = TaskTitleExtractor.extractFromPromptOnly(rawTitle, maxLength: 40) {
-                    return ResolvedConversationTitle(title: promptTitle, source: .prompt)
-                }
-            } else if let cleaned = TaskTitleExtractor.cleanConversationTitle(rawTitle) {
-                return ResolvedConversationTitle(title: cleaned, source: .canonical)
-            }
-        }
-
-        if let rawFirstMsg,
-           let promptTitle = TaskTitleExtractor.extractFromPromptOnly(rawFirstMsg, maxLength: 40) {
-            return ResolvedConversationTitle(title: promptTitle, source: .prompt)
-        }
-
-        return nil
+        return results
     }
 
     public static func queryAntigravitySummariesDatabase(at dbURL: URL, conversationId: String) -> String? {

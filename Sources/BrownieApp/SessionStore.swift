@@ -112,6 +112,10 @@ final class SessionStore {
     private var lastTitleLookupAtBySession: [String: Date] = [:]
     @ObservationIgnored
     private var antigravityIdleStreakBySessionId: [String: Int] = [:]
+    @ObservationIgnored
+    private var isCodexSyncInFlight: Bool = false
+    @ObservationIgnored
+    private var codexIdleStreakBySessionId: [String: Int] = [:]
 
     private static let dayFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -277,6 +281,7 @@ final class SessionStore {
         }
 
         refreshActiveConversationTitles(force: true)
+        refreshCodexLocalSessions()
 
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 4_000_000_000)
@@ -329,7 +334,7 @@ final class SessionStore {
     private func ingestEvent(_ event: HookEvent, ignoreEnabledToggle: Bool) {
         var needsPersist = false
 
-        if event.source == .codex && !settings.codexHasReceivedEvent && !ignoreEnabledToggle {
+        if event.source == .codex && event.eventName != "LocalSync" && !settings.codexHasReceivedEvent && !ignoreEnabledToggle {
             settings.codexHasReceivedEvent = true
             needsPersist = true
         }
@@ -346,6 +351,7 @@ final class SessionStore {
         }
 
         antigravityIdleStreakBySessionId.removeValue(forKey: event.sessionId)
+        codexIdleStreakBySessionId.removeValue(forKey: event.sessionId)
 
         let existingIndex = sessions.firstIndex(where: { $0.id == event.sessionId })
         var previousStatus: AgentStatus?
@@ -355,7 +361,7 @@ final class SessionStore {
             var record = sessions[index]
             previousStatus = record.status
 
-            if record.status == .freeing && !event.shouldUpdateTitle {
+            if !record.isArchived && record.status == .freeing && !event.shouldUpdateTitle {
                 if needsPersist { persistState() }
                 return
             }
@@ -893,7 +899,8 @@ final class SessionStore {
 
             if let currentIndex = self.sessions.firstIndex(where: { $0.id == sessionId }) {
                 self.sessions[currentIndex].isArchived = true
-                self.sessions[currentIndex].endedAt = self.sessions[currentIndex].endedAt ?? Date()
+                self.sessions[currentIndex].status = .ended
+                self.sessions[currentIndex].endedAt = Date()
             }
             self.returnStack.remove(sessionId)
             if self.activeFocusSessionId == sessionId {
@@ -1122,6 +1129,9 @@ final class SessionStore {
         }
         refreshHookStatus()
         persistState()
+        if enabled {
+            refreshCodexLocalSessions()
+        }
     }
 
     func refreshHookStatus() {
@@ -1409,6 +1419,200 @@ final class SessionStore {
         titleRefreshTickCounter += 1
         if titleRefreshTickCounter % 4 == 0 {
             refreshActiveConversationTitles(force: false)
+            refreshCodexLocalSessions()
+        }
+    }
+
+    private func refreshCodexLocalSessions() {
+        guard settings.codexEnabled, !isCodexSyncInFlight else { return }
+        let nowDate = Date()
+        let trackedIds = Set(
+            sessions
+                .filter {
+                    !$0.isArchived
+                        && $0.source == .codex
+                        && !$0.isRemote
+                        && !$0.id.hasPrefix("demo-")
+                }
+                .map(\.id)
+        )
+        isCodexSyncInFlight = true
+        let resolver = titleResolver
+        Task { @MainActor [weak self] in
+            let discovered = await resolver.discoverActiveCodexThreads(
+                now: nowDate,
+                trackedSessionIds: trackedIds
+            )
+            guard let self else { return }
+            self.isCodexSyncInFlight = false
+            self.applyDiscoveredCodexThreads(discovered, now: Date())
+        }
+    }
+
+    private func applyDiscoveredCodexThreads(_ discovered: [DiscoveredCodexThread], now: Date) {
+        guard settings.codexEnabled, !discovered.isEmpty else { return }
+
+        var didChange = false
+        var lullabyDirty = false
+        var newlyWaitingSessions: [SessionRecord] = []
+        var newlyCompletedSessions: [SessionRecord] = []
+
+        for thread in discovered where !thread.isSubagent {
+            let activityDate = max(thread.updatedAt, thread.rolloutModificationDate ?? .distantPast)
+            let ageSinceActivity = now.timeIntervalSince(activityDate)
+            let existingIndex = sessions.firstIndex(where: { $0.id == thread.sessionId })
+
+            switch thread.runtimeState {
+            case .running, .waiting:
+                codexIdleStreakBySessionId.removeValue(forKey: thread.sessionId)
+                let targetStatus: AgentStatus = (thread.runtimeState == .waiting) ? .waiting : .running
+
+                if let idx = existingIndex {
+                    let existing = sessions[idx]
+                    if !existing.isArchived && existing.status == .freeing {
+                        continue
+                    }
+
+                    if existing.isArchived {
+                        let archivedRef = existing.endedAt ?? existing.lastEventAt
+                        guard ageSinceActivity <= 7200,
+                              activityDate > archivedRef.addingTimeInterval(1.0) else {
+                            continue
+                        }
+                        let event = HookEvent(
+                            source: .codex,
+                            eventName: "LocalSync",
+                            sessionId: thread.sessionId,
+                            cwd: thread.cwd ?? existing.cwd,
+                            promptText: thread.title?.source == .prompt ? thread.title?.title : nil,
+                            pendingCommand: targetStatus == .waiting ? thread.pendingCommand : nil,
+                            summary: nil,
+                            status: targetStatus,
+                            timestamp: now,
+                            shouldUpdateTitle: false,
+                            clientApp: nil,
+                            deepLinkURL: existing.deepLinkURL,
+                            isRemote: false,
+                            conversationTitle: thread.title?.source == .canonical ? thread.title?.title : nil,
+                            transcriptPath: thread.rolloutPath ?? existing.transcriptPath
+                        )
+                        ingestEvent(event, ignoreEnabledToggle: false)
+                        continue
+                    }
+
+                    if let cwd = thread.cwd, !cwd.isEmpty, sessions[idx].cwd != cwd {
+                        sessions[idx].cwd = cwd
+                        didChange = true
+                    }
+                    if let rolloutPath = thread.rolloutPath, !rolloutPath.isEmpty, sessions[idx].transcriptPath != rolloutPath {
+                        sessions[idx].transcriptPath = rolloutPath
+                        didChange = true
+                    }
+                    if !sessions[idx].isTitleCustom,
+                       sessions[idx].titleSource != .custom,
+                       let resolved = thread.title {
+                        let shouldUpgradeCanonical = resolved.source == .canonical
+                            && (sessions[idx].titleSource != .canonical || sessions[idx].title != resolved.title)
+                        let shouldUpgradeFallback = resolved.source == .prompt
+                            && sessions[idx].titleSource == .fallback
+                            && sessions[idx].title != resolved.title
+                        if shouldUpgradeCanonical || shouldUpgradeFallback {
+                            sessions[idx].title = resolved.title
+                            sessions[idx].titleSource = resolved.source
+                            didChange = true
+                        }
+                    }
+
+                    let ageSinceLastEvent = now.timeIntervalSince(sessions[idx].lastEventAt)
+                    let currentStatus = sessions[idx].status
+                    if currentStatus == .done || currentStatus == .error || currentStatus == .ended {
+                        if ageSinceActivity < 1800
+                            && ageSinceLastEvent >= 4.0
+                            && activityDate > sessions[idx].lastEventAt.addingTimeInterval(1.0) {
+                            sessions[idx].status = targetStatus
+                            sessions[idx].endedAt = nil
+                            sessions[idx].pendingCommand = (targetStatus == .waiting) ? thread.pendingCommand : nil
+                            sessions[idx].lastEventAt = now
+                            didChange = true
+                            lullabyDirty = true
+                            if targetStatus == .waiting {
+                                newlyWaitingSessions.append(sessions[idx])
+                            }
+                        }
+                    } else if currentStatus == .running && targetStatus == .waiting && ageSinceLastEvent >= 2.0 {
+                        sessions[idx].status = .waiting
+                        sessions[idx].pendingCommand = thread.pendingCommand
+                        sessions[idx].lastEventAt = now
+                        didChange = true
+                        newlyWaitingSessions.append(sessions[idx])
+                    } else if currentStatus == .waiting && targetStatus == .running && ageSinceLastEvent >= 4.0 {
+                        sessions[idx].status = .running
+                        sessions[idx].pendingCommand = nil
+                        sessions[idx].lastEventAt = now
+                        didChange = true
+                    }
+                } else {
+                    guard ageSinceActivity <= 7200 else {
+                        continue
+                    }
+                    let event = HookEvent(
+                        source: .codex,
+                        eventName: "LocalSync",
+                        sessionId: thread.sessionId,
+                        cwd: thread.cwd,
+                        promptText: thread.title?.source == .prompt ? thread.title?.title : nil,
+                        pendingCommand: targetStatus == .waiting ? thread.pendingCommand : nil,
+                        summary: nil,
+                        status: targetStatus,
+                        timestamp: now,
+                        shouldUpdateTitle: false,
+                        clientApp: nil,
+                        deepLinkURL: nil,
+                        isRemote: false,
+                        conversationTitle: thread.title?.source == .canonical ? thread.title?.title : nil,
+                        transcriptPath: thread.rolloutPath
+                    )
+                    ingestEvent(event, ignoreEnabledToggle: false)
+                }
+
+            case .idle:
+                guard let idx = existingIndex else {
+                    continue
+                }
+                let existing = sessions[idx]
+                guard !existing.isArchived && (existing.status == .running || existing.status == .waiting) else {
+                    codexIdleStreakBySessionId.removeValue(forKey: thread.sessionId)
+                    continue
+                }
+                guard now.timeIntervalSince(existing.lastEventAt) >= 4.0 else {
+                    continue
+                }
+                let streak = codexIdleStreakBySessionId[thread.sessionId, default: 0] + 1
+                if streak >= 2 {
+                    codexIdleStreakBySessionId.removeValue(forKey: thread.sessionId)
+                    sessions[idx].status = .done
+                    sessions[idx].endedAt = now
+                    sessions[idx].pendingCommand = nil
+                    didChange = true
+                    lullabyDirty = true
+                    newlyCompletedSessions.append(sessions[idx])
+                } else {
+                    codexIdleStreakBySessionId[thread.sessionId] = streak
+                }
+            }
+        }
+
+        if didChange {
+            persistState()
+        }
+        if lullabyDirty {
+            audio.setLullabyMode(activeSessions.isEmpty)
+        }
+        for waiting in newlyWaitingSessions {
+            handleStatusTransition(to: .waiting, record: waiting)
+        }
+        for completed in newlyCompletedSessions {
+            handleStatusTransition(to: .done, record: completed)
         }
     }
 
@@ -1655,9 +1859,10 @@ final class SessionStore {
         activeFocusSessionId = loaded.activeFocusSessionId
         returnStack = loaded.returnStack
 
-        // Archive any sessions caught mid-freeing animation across an app restart.
-        for index in sessions.indices where !sessions[index].isArchived && sessions[index].status == .freeing {
+        // Archive and finalize any sessions persisted with .freeing status (including legacy archived entries).
+        for index in sessions.indices where sessions[index].status == .freeing {
             sessions[index].isArchived = true
+            sessions[index].status = .ended
             sessions[index].endedAt = sessions[index].endedAt ?? Date()
         }
 

@@ -184,6 +184,17 @@ public enum HookNormalizer {
             return nil
         }
 
+        if firstBool(in: json, keys: ["is_subagent", "isSubagent"]) == true
+            || firstNonEmptyString(in: json, keys: ["parent_thread_id", "parentThreadId", "attached_thread_parent_id"]) != nil {
+            return nil
+        }
+        if let sourceDict = json["source"] as? [String: Any], sourceDict["subagent"] != nil {
+            return nil
+        }
+        if let sourceStr = json["source"] as? String, sourceStr.lowercased().contains("subagent") {
+            return nil
+        }
+
         let explicitSessionId = firstNonEmptyString(
             in: json,
             keys: ["session_id", "sessionId", "thread-id", "thread_id", "threadId"]

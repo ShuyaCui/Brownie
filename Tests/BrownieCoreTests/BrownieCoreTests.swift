@@ -1566,6 +1566,286 @@ final class BrownieCoreTests: XCTestCase {
     }
     #endif
 
+    // MARK: - Codex Live Rollout Discovery & Subagent Filtering
+
+    func testCodexRolloutStatusClassification() {
+        let activeLines = [
+            #"{"type":"response_item","payload":{"type":"custom_tool_call","name":"shell"}}"#,
+            #"{"type":"token_usage_record","payload":{}}"#,
+            #"{"type":"event_msg","payload":{"type":"raw_response_completed"}}"#,
+            #"{"type":"response_item","payload":{"type":"custom_tool_call_output","output":"ok"}}"#,
+            #"{"type":"event_msg","payload":{"type":"token_count"}}"#,
+            #"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"text","text":"Working"}]}}"#,
+            #"{"type":"world_state","payload":{}}"#,
+            #"{"type":"event_msg","payload":{"type":"item_completed"}}"#
+        ].joined(separator: "\n")
+        let active = ConversationTitleResolver.parseCodexRolloutStatus(
+            fromTailData: Data(activeLines.utf8),
+            startsMidLine: false
+        )
+        XCTAssertEqual(active?.state, .running)
+        XCTAssertNil(active?.pendingCommand)
+
+        let completeLines = [
+            #"{"type":"response_item","payload":{"type":"reasoning"}}"#,
+            #"{"type":"event_msg","payload":{"type":"item_completed"}}"#,
+            #"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"text","text":"Done"}]}}"#,
+            #"{"type":"token_usage_record","payload":{}}"#,
+            #"{"type":"event_msg","payload":{"type":"token_count"}}"#,
+            #"{"type":"event_msg","payload":{"type":"task_complete"}}"#
+        ].joined(separator: "\n")
+        let completed = ConversationTitleResolver.parseCodexRolloutStatus(
+            fromTailData: Data(completeLines.utf8),
+            startsMidLine: false
+        )
+        XCTAssertEqual(completed?.state, .idle)
+
+        let completeWithTrailingMeta = [
+            #"{"type":"response_item","payload":{"type":"custom_tool_call_output","output":"ok"}}"#,
+            #"{"type":"event_msg","payload":{"type":"task_complete"}}"#,
+            #"{"type":"event_msg","payload":{"type":"thread_settings_applied"}}"#
+        ].joined(separator: "\n")
+        let trailingMeta = ConversationTitleResolver.parseCodexRolloutStatus(
+            fromTailData: Data(completeWithTrailingMeta.utf8),
+            startsMidLine: false
+        )
+        XCTAssertEqual(trailingMeta?.state, .idle)
+
+        let abortedLines = [
+            #"{"type":"event_msg","payload":{"type":"task_started"}}"#,
+            #"{"type":"event_msg","payload":{"type":"turn_aborted"}}"#
+        ].joined(separator: "\n")
+        let aborted = ConversationTitleResolver.parseCodexRolloutStatus(
+            fromTailData: Data(abortedLines.utf8),
+            startsMidLine: false
+        )
+        XCTAssertEqual(aborted?.state, .idle)
+
+        let approvalLines = [
+            #"{"type":"event_msg","payload":{"type":"task_started"}}"#,
+            #"{"type":"event_msg","payload":{"type":"exec_approval_request","command":["swift","test"]}}"#
+        ].joined(separator: "\n")
+        let approval = ConversationTitleResolver.parseCodexRolloutStatus(
+            fromTailData: Data(approvalLines.utf8),
+            startsMidLine: false
+        )
+        XCTAssertEqual(approval?.state, .waiting)
+        XCTAssertEqual(approval?.pendingCommand, "swift test")
+
+        let bootstrapLines = [
+            #"{"type":"session_meta","payload":{"id":"boot-1","cwd":"/tmp/app"}}"#,
+            #"{"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"system rules"}]}}"#,
+            #"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>ctx</environment_context>"}]}}"#
+        ].joined(separator: "\n")
+        XCTAssertNil(
+            ConversationTitleResolver.parseCodexRolloutStatus(
+                fromTailData: Data(bootstrapLines.utf8),
+                startsMidLine: false
+            )
+        )
+
+        let truncatedLines = [
+            #"broken partial prefix {"type":"event_msg","payload":{"type":"task_complete"}}"#,
+            #"{"type":"event_msg","payload":{"type":"item_completed"}}"#
+        ].joined(separator: "\n")
+        let truncated = ConversationTitleResolver.parseCodexRolloutStatus(
+            fromTailData: Data(truncatedLines.utf8),
+            startsMidLine: true
+        )
+        XCTAssertEqual(truncated?.state, .running)
+    }
+
+    func testCodexSubagentFiltering() throws {
+        XCTAssertTrue(
+            ConversationTitleResolver.isCodexSubagent(
+                source: #"{"subagent":{"other":"guardian"}}"#,
+                threadSource: nil,
+                attachedThreadParentId: nil
+            )
+        )
+        XCTAssertFalse(
+            ConversationTitleResolver.isCodexSubagent(
+                source: "vscode",
+                threadSource: nil,
+                attachedThreadParentId: nil
+            )
+        )
+        XCTAssertTrue(
+            ConversationTitleResolver.isCodexSubagent(
+                source: "vscode",
+                threadSource: nil,
+                attachedThreadParentId: "parent-thread-1"
+            )
+        )
+        XCTAssertTrue(
+            ConversationTitleResolver.isCodexSubagent(
+                source: nil,
+                threadSource: #"{"subagent":"review"}"#,
+                attachedThreadParentId: nil
+            )
+        )
+
+        let boolSubagent = Data(#"{"session_id":"cx-sub-1","cwd":"/tmp/r","is_subagent":true}"#.utf8)
+        XCTAssertNil(HookNormalizer.normalize(source: .codex, eventName: "UserPromptSubmit", stdinData: boolSubagent))
+
+        let dictSubagent = Data(#"{"session_id":"cx-sub-2","cwd":"/tmp/r","source":{"subagent":{"other":"guardian"}}}"#.utf8)
+        XCTAssertNil(HookNormalizer.normalize(source: .codex, eventName: "PostToolUse", stdinData: dictSubagent))
+
+        let parentSubagent = Data(#"{"session_id":"cx-sub-3","cwd":"/tmp/r","parent_thread_id":"cx-parent"}"#.utf8)
+        XCTAssertNil(HookNormalizer.normalize(source: .codex, eventName: "Stop", stdinData: parentSubagent))
+
+        let normalPayload = Data(#"{"session_id":"cx-main-1","cwd":"/tmp/r","prompt":"Fix live sync"}"#.utf8)
+        let normalEvent = try XCTUnwrap(HookNormalizer.normalize(source: .codex, eventName: "UserPromptSubmit", stdinData: normalPayload))
+        XCTAssertEqual(normalEvent.sessionId, "cx-main-1")
+        XCTAssertEqual(normalEvent.status, .running)
+    }
+
+    func testDiscoverActiveCodexThreadsFromRolloutsAndSessionIndex() async throws {
+        let fm = FileManager.default
+        let tempHome = try makeTempDirectory()
+        defer { try? fm.removeItem(at: tempHome) }
+
+        let now = Date()
+        let cal = Calendar.current
+        let comps = cal.dateComponents([.year, .month, .day], from: now)
+        let codexDir = tempHome.appendingPathComponent(".codex", isDirectory: true)
+        let dayDir = codexDir
+            .appendingPathComponent("sessions", isDirectory: true)
+            .appendingPathComponent(String(format: "%04d", comps.year ?? 2026), isDirectory: true)
+            .appendingPathComponent(String(format: "%02d", comps.month ?? 1), isDirectory: true)
+            .appendingPathComponent(String(format: "%02d", comps.day ?? 1), isDirectory: true)
+        try fm.createDirectory(at: dayDir, withIntermediateDirectories: true)
+
+        let runningId = "01a2ab3d-9b0a-7343-8e6f-598878c7d905"
+        let waitingId = "01a2ac2c-c712-70d2-adb3-cf67c89096b1"
+        let idleId = "01a2aca6-9c17-7423-b753-afb30022d47c"
+        let guardianId = "01a2ac5c-6b0c-7e82-836c-5a5db6473d51"
+
+        let indexData = Data("""
+        {"id":"\(runningId)","thread_name":"视频探针测试"}
+        {"id":"\(waitingId)","thread_name":"迁移 GPT 探针"}
+        {"id":"\(idleId)","thread_name":"已完工对话"}
+        """.utf8)
+        try indexData.write(to: codexDir.appendingPathComponent("session_index.jsonl"))
+
+        let runningContent = [
+            #"{"type":"session_meta","payload":{"id":"\#(runningId)","cwd":"/Users/suya/Projects/evaluation-platform","source":"vscode"}}"#,
+            #"{"type":"event_msg","payload":{"type":"item_completed"}}"#
+        ].joined(separator: "\n")
+        try Data(runningContent.utf8).write(to: dayDir.appendingPathComponent("rollout-2026-12-25T11-27-51-\(runningId).jsonl"))
+
+        let waitingContent = [
+            #"{"type":"session_meta","payload":{"id":"\#(waitingId)","cwd":"/Users/suya/Projects/evaluation-platform","source":"vscode"}}"#,
+            #"{"type":"event_msg","payload":{"type":"exec_approval_request","command":"git push origin main"}}"#
+        ].joined(separator: "\n")
+        try Data(waitingContent.utf8).write(to: dayDir.appendingPathComponent("rollout-2026-12-25T15-49-05-\(waitingId).jsonl"))
+
+        let idleContent = [
+            #"{"type":"session_meta","payload":{"id":"\#(idleId)","cwd":"/Users/suya/Projects/llm-intelligence-screening","source":"vscode"}}"#,
+            #"{"type":"event_msg","payload":{"type":"task_complete"}}"#
+        ].joined(separator: "\n")
+        try Data(idleContent.utf8).write(to: dayDir.appendingPathComponent("rollout-2026-12-25T18-02-09-\(idleId).jsonl"))
+
+        let guardianContent = [
+            #"{"type":"session_meta","payload":{"id":"\#(guardianId)","cwd":"/Users/suya/Projects/evaluation-platform","source":{"subagent":{"other":"guardian"}}}}"#,
+            #"{"type":"event_msg","payload":{"type":"item_completed"}}"#
+        ].joined(separator: "\n")
+        try Data(guardianContent.utf8).write(to: dayDir.appendingPathComponent("rollout-2026-12-25T16-41-07-\(guardianId).jsonl"))
+
+        let resolver = ConversationTitleResolver(homeDirectory: tempHome, environment: [:])
+
+        let untracked = await resolver.discoverActiveCodexThreads(now: now, trackedSessionIds: [])
+        XCTAssertEqual(Set(untracked.map(\.sessionId)), Set([runningId, waitingId]))
+
+        let runningThread = try XCTUnwrap(untracked.first(where: { $0.sessionId == runningId }))
+        XCTAssertEqual(runningThread.runtimeState, .running)
+        XCTAssertEqual(runningThread.title, ResolvedConversationTitle(title: "视频探针测试", source: .canonical))
+        XCTAssertEqual(runningThread.cwd, "/Users/suya/Projects/evaluation-platform")
+
+        let waitingThread = try XCTUnwrap(untracked.first(where: { $0.sessionId == waitingId }))
+        XCTAssertEqual(waitingThread.runtimeState, .waiting)
+        XCTAssertEqual(waitingThread.pendingCommand, "git push origin main")
+        XCTAssertEqual(waitingThread.title, ResolvedConversationTitle(title: "迁移 GPT 探针", source: .canonical))
+
+        let withTrackedIdle = await resolver.discoverActiveCodexThreads(now: now, trackedSessionIds: [idleId])
+        let idleThread = try XCTUnwrap(withTrackedIdle.first(where: { $0.sessionId == idleId }))
+        XCTAssertEqual(idleThread.runtimeState, .idle)
+        XCTAssertEqual(idleThread.title, ResolvedConversationTitle(title: "已完工对话", source: .canonical))
+    }
+
+    #if canImport(SQLite3)
+    func testCodexStateDatabaseNamePreviewAndThreadDiscovery() async throws {
+        let fm = FileManager.default
+        let tempHome = try makeTempDirectory()
+        defer { try? fm.removeItem(at: tempHome) }
+
+        let codexDir = tempHome.appendingPathComponent(".codex", isDirectory: true)
+        let rolloutsDir = codexDir.appendingPathComponent("rollouts", isDirectory: true)
+        try fm.createDirectory(at: rolloutsDir, withIntermediateDirectories: true)
+
+        let now = Date()
+        let nowSec = Int64(now.timeIntervalSince1970)
+        let nowMs = nowSec * 1000
+
+        let namedRunURL = rolloutsDir.appendingPathComponent("rollout-named.jsonl")
+        let previewRunURL = rolloutsDir.appendingPathComponent("rollout-preview.jsonl")
+        let guardianURL = rolloutsDir.appendingPathComponent("rollout-guardian.jsonl")
+        let archivedURL = rolloutsDir.appendingPathComponent("rollout-archived.jsonl")
+
+        try Data(#"{"type":"event_msg","payload":{"type":"item_completed"}}"#.utf8).write(to: namedRunURL)
+        try Data(#"{"type":"event_msg","payload":{"type":"exec_approval_request","command":"npm test"}}"#.utf8).write(to: previewRunURL)
+        try Data(#"{"type":"event_msg","payload":{"type":"item_completed"}}"#.utf8).write(to: guardianURL)
+        try Data(#"{"type":"event_msg","payload":{"type":"item_completed"}}"#.utf8).write(to: archivedURL)
+
+        let dbURL = codexDir.appendingPathComponent("state_5.sqlite")
+        try executeSQL(at: dbURL, statements: [
+            """
+            CREATE TABLE threads (
+                id TEXT PRIMARY KEY,
+                rollout_path TEXT,
+                updated_at INTEGER,
+                updated_at_ms INTEGER,
+                source TEXT,
+                thread_source TEXT,
+                cwd TEXT,
+                name TEXT,
+                title TEXT,
+                preview TEXT,
+                first_user_message TEXT,
+                archived INTEGER,
+                attached_thread_parent_id TEXT
+            );
+            """,
+            "INSERT INTO threads VALUES ('cx-named', '\(namedRunURL.path)', \(nowSec), \(nowMs), 'vscode', NULL, '/Users/suya/Projects/eval', 'Renamed Thread Name', '', 'preview fallback', 'raw msg', 0, NULL);",
+            "INSERT INTO threads VALUES ('cx-preview', '\(previewRunURL.path)', \(nowSec), \(nowMs - 5000), 'vscode', NULL, '/Users/suya/Projects/app', '', '', 'Preview Task Title', 'raw msg', 0, NULL);",
+            "INSERT INTO threads VALUES ('cx-guardian', '\(guardianURL.path)', \(nowSec), \(nowMs), '{\"subagent\":{\"other\":\"guardian\"}}', NULL, '/Users/suya/Projects/eval', 'Guardian review', 'Guardian review', '', '', 0, NULL);",
+            "INSERT INTO threads VALUES ('cx-archived', '\(archivedURL.path)', \(nowSec), \(nowMs), 'vscode', NULL, '/Users/suya/Projects/eval', 'Archived Thread', 'Archived Thread', '', '', 1, NULL);"
+        ])
+
+        XCTAssertEqual(
+            ConversationTitleResolver.queryCodexStateDatabase(at: dbURL, sessionId: "cx-named"),
+            ResolvedConversationTitle(title: "Renamed Thread Name", source: .canonical)
+        )
+        XCTAssertEqual(
+            ConversationTitleResolver.queryCodexStateDatabase(at: dbURL, sessionId: "cx-preview"),
+            ResolvedConversationTitle(title: "Preview Task Title", source: .canonical)
+        )
+
+        let resolver = ConversationTitleResolver(homeDirectory: tempHome, environment: [:])
+        let discovered = await resolver.discoverActiveCodexThreads(now: now, trackedSessionIds: ["cx-archived"])
+        XCTAssertEqual(Set(discovered.map(\.sessionId)), Set(["cx-named", "cx-preview"]))
+
+        let named = try XCTUnwrap(discovered.first(where: { $0.sessionId == "cx-named" }))
+        XCTAssertEqual(named.runtimeState, .running)
+        XCTAssertEqual(named.title, ResolvedConversationTitle(title: "Renamed Thread Name", source: .canonical))
+
+        let preview = try XCTUnwrap(discovered.first(where: { $0.sessionId == "cx-preview" }))
+        XCTAssertEqual(preview.runtimeState, .waiting)
+        XCTAssertEqual(preview.pendingCommand, "npm test")
+        XCTAssertEqual(preview.title, ResolvedConversationTitle(title: "Preview Task Title", source: .canonical))
+    }
+    #endif
+
     // MARK: - Test Helpers
 
     private func makeTempDirectory() throws -> URL {
