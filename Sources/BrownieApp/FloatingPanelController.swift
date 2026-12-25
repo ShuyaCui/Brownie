@@ -138,6 +138,20 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
 
         menu.addItem(.separator())
 
+        let updateTitle: String
+        if let manifest = store.availableUpdateManifest {
+            updateTitle = "更新到 v\(manifest.version)…"
+        } else {
+            updateTitle = "检查更新…"
+        }
+        let updateItem = NSMenuItem(
+            title: updateTitle,
+            action: #selector(menuUpdateAction),
+            keyEquivalent: ""
+        )
+        updateItem.target = self
+        menu.addItem(updateItem)
+
         let quitItem = NSMenuItem(
             title: "退出 Brownie",
             action: #selector(menuQuitApp),
@@ -170,6 +184,17 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
 
     @objc private func menuResetPosition() {
         resetPosition()
+    }
+
+    @objc private func menuUpdateAction() {
+        if store.availableUpdateManifest != nil {
+            store.installAvailableUpdate()
+        } else {
+            if !isPanelVisible {
+                show()
+            }
+            store.checkForUpdates(manual: true)
+        }
     }
 
     @objc private func menuQuitApp() {

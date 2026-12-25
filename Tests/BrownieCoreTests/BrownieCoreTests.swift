@@ -1064,6 +1064,113 @@ final class BrownieCoreTests: XCTestCase {
         XCTAssertEqual(id1, id3)
     }
 
+    // MARK: - UpdateManifest & UpdateComparator
+
+    func testUpdateManifestDecodingAndDisplayLabel() throws {
+        let json = Data("""
+        {
+          "version": "0.1.24",
+          "build": 24,
+          "commit": "abc1234",
+          "notes": "feat: add in-app updater",
+          "downloadURL": "https://github.com/ShuyaCui/Brownie/releases/download/v0.1.24/Brownie-macos-universal.zip",
+          "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "publishedAt": "2026-12-25T09:00:00Z"
+        }
+        """.utf8)
+        let manifest = try JSONDecoder().decode(UpdateManifest.self, from: json)
+        XCTAssertEqual(manifest.version, "0.1.24")
+        XCTAssertEqual(manifest.build, 24)
+        XCTAssertEqual(manifest.commit, "abc1234")
+        XCTAssertEqual(manifest.publishedAt, "2026-12-25T09:00:00Z")
+
+        XCTAssertEqual(AppVersionInfo(version: "0.1.24", build: 24, commit: "abc1234").displayLabel, "v0.1.24 (abc1234)")
+        XCTAssertEqual(AppVersionInfo(version: "0.1.24", build: 24, commit: "").displayLabel, "v0.1.24")
+    }
+
+    func testUpdateComparatorVersionOrdering() {
+        let validSHA = String(repeating: "a", count: 64)
+        let validURL = "https://github.com/ShuyaCui/Brownie/releases/download/v0.1.24/Brownie-macos-universal.zip"
+
+        let manifest24 = UpdateManifest(
+            version: "0.1.24",
+            build: 24,
+            commit: "abc1234",
+            notes: "update",
+            downloadURL: validURL,
+            sha256: validSHA
+        )
+        // Legacy build 1 upgrades to build 24
+        XCTAssertTrue(UpdateComparator.isNewer(manifest: manifest24, current: AppVersionInfo(version: "0.1.0", build: 1)))
+        // Equal build and version -> not newer
+        XCTAssertFalse(UpdateComparator.isNewer(manifest: manifest24, current: AppVersionInfo(version: "0.1.24", build: 24)))
+        // Higher build -> newer even if version looks smaller
+        XCTAssertTrue(UpdateComparator.isNewer(manifest: manifest24, current: AppVersionInfo(version: "0.2.0", build: 23)))
+        // Lower build -> not newer
+        XCTAssertFalse(UpdateComparator.isNewer(manifest: manifest24, current: AppVersionInfo(version: "0.1.24", build: 25)))
+        // Same build, higher numeric semver (0.1.24 > 0.1.9) -> newer
+        XCTAssertTrue(UpdateComparator.isNewer(manifest: manifest24, current: AppVersionInfo(version: "0.1.9", build: 24)))
+        XCTAssertEqual(UpdateComparator.compareVersionStrings("0.1.24", "0.1.9"), 1)
+        XCTAssertEqual(UpdateComparator.compareVersionStrings("v0.1.9", "0.1.24"), -1)
+        XCTAssertEqual(UpdateComparator.compareVersionStrings("0.1.24", "0.1.24"), 0)
+    }
+
+    func testUpdateComparatorSecurityValidation() {
+        let validSHA = "0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789abcdef"
+        let current = AppVersionInfo(version: "0.1.0", build: 1)
+
+        // Allowed URLs
+        XCTAssertTrue(UpdateComparator.isAllowedDownloadURL("https://github.com/ShuyaCui/Brownie/releases/download/v0.1.24/Brownie-macos-universal.zip"))
+        XCTAssertTrue(UpdateComparator.isAllowedDownloadURL("https://objects.githubusercontent.com/github-production-release-asset/123/456"))
+        XCTAssertTrue(UpdateComparator.isAllowedDownloadURL("https://release-assets.githubusercontent.com/github-production-release-asset/123/456"))
+
+        // Rejected URLs
+        XCTAssertFalse(UpdateComparator.isAllowedDownloadURL("http://github.com/ShuyaCui/Brownie/releases/download/v0.1.24/Brownie.zip"))
+        XCTAssertFalse(UpdateComparator.isAllowedDownloadURL("https://evil.example.com/ShuyaCui/Brownie/releases/download/v0.1.24/Brownie.zip"))
+        XCTAssertFalse(UpdateComparator.isAllowedDownloadURL("https://github.com/other/Brownie/releases/download/v0.1.24/Brownie.zip"))
+        XCTAssertFalse(UpdateComparator.isAllowedDownloadURL("https://github.com/ShuyaCui/Brownie/blob/main/Brownie.zip"))
+
+        let badURLManifest = UpdateManifest(
+            version: "0.1.24",
+            build: 24,
+            commit: "abc1234",
+            notes: "bad",
+            downloadURL: "http://github.com/ShuyaCui/Brownie/releases/download/v0.1.24/Brownie.zip",
+            sha256: validSHA
+        )
+        XCTAssertFalse(UpdateComparator.isNewer(manifest: badURLManifest, current: current))
+
+        let badSHAManifest = UpdateManifest(
+            version: "0.1.24",
+            build: 24,
+            commit: "abc1234",
+            notes: "bad sha",
+            downloadURL: "https://github.com/ShuyaCui/Brownie/releases/download/v0.1.24/Brownie-macos-universal.zip",
+            sha256: "short-sha"
+        )
+        XCTAssertFalse(UpdateComparator.isNewer(manifest: badSHAManifest, current: current))
+
+        let nonHexManifest = UpdateManifest(
+            version: "0.1.24",
+            build: 24,
+            commit: "abc1234",
+            notes: "non hex",
+            downloadURL: "https://github.com/ShuyaCui/Brownie/releases/download/v0.1.24/Brownie-macos-universal.zip",
+            sha256: String(repeating: "z", count: 64)
+        )
+        XCTAssertFalse(UpdateComparator.isNewer(manifest: nonHexManifest, current: current))
+
+        let validManifest = UpdateManifest(
+            version: "0.1.24",
+            build: 24,
+            commit: "abc1234",
+            notes: "ok",
+            downloadURL: "https://objects.githubusercontent.com/assets/Brownie-macos-universal.zip",
+            sha256: validSHA
+        )
+        XCTAssertTrue(UpdateComparator.isNewer(manifest: validManifest, current: current))
+    }
+
     // MARK: - Test Helpers
 
     private func makeTempDirectory() throws -> URL {

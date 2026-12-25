@@ -60,6 +60,8 @@ struct PopoverContentView: View {
         .animation(.easeInOut(duration: 0.16), value: store.topReturnSession?.id)
         .animation(.easeInOut(duration: 0.16), value: store.statusMessage)
         .animation(.easeInOut(duration: 0.16), value: store.settings.isMiniCollapsed)
+        .animation(.easeInOut(duration: 0.16), value: store.updateState)
+        .animation(.easeInOut(duration: 0.16), value: store.dismissedUpdateBuild)
     }
 
     private var fullPanelContent: some View {
@@ -67,6 +69,19 @@ struct PopoverContentView: View {
             headerBar
 
             Divider()
+
+            if !store.showingSettings {
+                if case .downloading(let manifest) = store.updateState {
+                    updatingProgressStrip(for: manifest)
+                    Divider()
+                } else if case .installing(let manifest) = store.updateState {
+                    updatingProgressStrip(for: manifest)
+                    Divider()
+                } else if let manifest = store.visibleAvailableUpdate {
+                    updateAvailableStrip(for: manifest)
+                    Divider()
+                }
+            }
 
             if !store.showingSettings, let top = store.topReturnSession {
                 returnBreadcrumbStrip(for: top)
@@ -300,24 +315,109 @@ struct PopoverContentView: View {
                     cancelRename()
                     store.showingSettings.toggle()
                 } label: {
-                    Image(systemName: store.showingSettings ? "gearshape.fill" : "gearshape")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(store.showingSettings ? Color.accentColor : Color.primary)
-                        .frame(width: 26, height: 26)
-                        .background(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(store.showingSettings ? Color.primary.opacity(0.10) : Color.clear)
-                        )
-                        .contentShape(Rectangle())
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: store.showingSettings ? "gearshape.fill" : "gearshape")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(store.showingSettings ? Color.accentColor : Color.primary)
+                            .frame(width: 26, height: 26)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(store.showingSettings ? Color.primary.opacity(0.10) : Color.clear)
+                            )
+
+                        if store.availableUpdateManifest != nil {
+                            Circle()
+                                .fill(Color.green)
+                                .frame(width: 6, height: 6)
+                                .offset(x: -4, y: 4)
+                        }
+                    }
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("设置")
+                .help(store.availableUpdateManifest.map { "设置（有新版本 v\($0.version)）" } ?? "设置")
                 .accessibilityLabel("设置")
             }
         }
         .padding(.horizontal, 12)
         .frame(height: 44)
         .background(PanelDragArea(makeContextMenu: makeContextMenu))
+    }
+
+    // MARK: - Conditional Update Strips
+
+    private func updatingProgressStrip(for manifest: UpdateManifest) -> some View {
+        HStack(spacing: 8) {
+            ProgressView()
+                .controlSize(.small)
+
+            Text("⬆ 正在更新到 v\(manifest.version)…")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: 4)
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 34)
+        .background(Color.green.opacity(0.10))
+    }
+
+    private func updateAvailableStrip(for manifest: UpdateManifest) -> some View {
+        let trimmedNotes = manifest.notes.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return HStack(spacing: 6) {
+            HStack(spacing: 4) {
+                Text("⬆ 新版本 v\(manifest.version)")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                if !trimmedNotes.isEmpty {
+                    Text("· \(trimmedNotes)")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+            .help(trimmedNotes.isEmpty ? "新版本 v\(manifest.version)" : trimmedNotes)
+
+            Spacer(minLength: 4)
+
+            Button {
+                store.installAvailableUpdate()
+            } label: {
+                Text("立即更新")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Color.green)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(Color.green.opacity(0.16))
+                    )
+            }
+            .buttonStyle(.plain)
+            .help("下载校验并重启更新到 v\(manifest.version)")
+
+            Button {
+                store.dismissAvailableUpdateBanner()
+            } label: {
+                Text("×")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("暂不提示此版本")
+            .accessibilityLabel("暂不提示此版本")
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 34)
+        .background(Color.green.opacity(0.10))
     }
 
     // MARK: - Conditional Return Strip

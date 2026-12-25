@@ -534,6 +534,11 @@ struct SettingsView: View {
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
 
+            Divider()
+                .opacity(0.6)
+
+            versionUpdateRow
+
             Button {
                 NSApplication.shared.terminate(nil)
             } label: {
@@ -549,5 +554,109 @@ struct SettingsView: View {
             }
             .buttonStyle(.plain)
         }
+    }
+
+    @ViewBuilder
+    private var versionUpdateRow: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .center, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("版本与更新")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.primary)
+
+                    Text("Brownie \(store.currentVersionInfo.displayLabel)")
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+
+                Spacer()
+
+                updateActionArea
+            }
+
+            if case .failed(let message) = store.updateState {
+                Text(message)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Color.orange)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(message)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var updateActionArea: some View {
+        switch store.updateState {
+        case .idle:
+            compactSettingsButton("检查更新") {
+                store.checkForUpdates(manual: true)
+            }
+
+        case .checking:
+            Text("检查中…")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+
+        case .upToDate:
+            HStack(spacing: 6) {
+                Text("✓ 已最新")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Color.green)
+                compactSettingsButton("检查更新") {
+                    store.checkForUpdates(manual: true)
+                }
+            }
+
+        case .available(let manifest):
+            HStack(spacing: 6) {
+                Text("新版本 v\(manifest.version)")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Color.green)
+                    .lineLimit(1)
+                Button {
+                    store.installAvailableUpdate()
+                } label: {
+                    Text("立即更新")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.green)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color.green.opacity(0.16))
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+
+        case .downloading, .installing:
+            Text("正在下载更新…")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+
+        case .failed:
+            compactSettingsButton("重试") {
+                store.checkForUpdates(manual: true)
+            }
+        }
+    }
+
+    private func compactSettingsButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.primary.opacity(0.08))
+                )
+        }
+        .buttonStyle(.plain)
     }
 }

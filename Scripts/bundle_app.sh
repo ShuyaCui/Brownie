@@ -12,13 +12,38 @@ if ! command -v swift >/dev/null 2>&1; then
     exit 1
 fi
 
-echo "==> Building release binaries (swift build -c release)..."
-swift build -c release
+BUILD_NUMBER="${BROWNIE_BUILD_NUMBER:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}"
+APP_VERSION="${BROWNIE_VERSION:-0.1.${BUILD_NUMBER}}"
+GIT_COMMIT="${BROWNIE_GIT_COMMIT:-$(git rev-parse --short=7 HEAD 2>/dev/null || echo dev)}"
+TARGET_ARCH="${BROWNIE_ARCH:-native}"
 
-BIN_DIR="$(swift build -c release --show-bin-path 2>/dev/null || true)"
+BUILD_ARGS=(-c release)
+CANDIDATE_DIRS=()
+if [[ "$TARGET_ARCH" == "universal" ]]; then
+    echo "==> Building universal release binaries (arm64 + x86_64)..."
+    BUILD_ARGS=(-c release --arch arm64 --arch x86_64)
+    swift build "${BUILD_ARGS[@]}"
+    BIN_DIR="$(swift build "${BUILD_ARGS[@]}" --show-bin-path 2>/dev/null || true)"
+    CANDIDATE_DIRS=(
+        "$BIN_DIR"
+        "$ROOT_DIR/.build/apple/Products/Release"
+        "$ROOT_DIR/.build/out/Products/Release"
+        "$ROOT_DIR/.build/release"
+    )
+else
+    echo "==> Building release binaries (swift build -c release)..."
+    swift build "${BUILD_ARGS[@]}"
+    BIN_DIR="$(swift build "${BUILD_ARGS[@]}" --show-bin-path 2>/dev/null || true)"
+    CANDIDATE_DIRS=(
+        "$BIN_DIR"
+        "$ROOT_DIR/.build/release"
+        "$ROOT_DIR/.build/out/Products/Release"
+    )
+fi
+
 APP_BIN=""
 HOOK_BIN=""
-for dir in "$BIN_DIR" "$ROOT_DIR/.build/release" "$ROOT_DIR/.build/out/Products/Release"; do
+for dir in "${CANDIDATE_DIRS[@]}"; do
     if [[ -n "$dir" && -f "$dir/Brownie" && -f "$dir/brownie-hook" ]]; then
         APP_BIN="$dir/Brownie"
         HOOK_BIN="$dir/brownie-hook"
@@ -27,7 +52,7 @@ for dir in "$BIN_DIR" "$ROOT_DIR/.build/release" "$ROOT_DIR/.build/out/Products/
 done
 
 if [[ -z "$APP_BIN" || ! -f "$APP_BIN" ]]; then
-    echo "Error: missing release binary 'Brownie' (checked: ${BIN_DIR:-<empty>}, $ROOT_DIR/.build/release, $ROOT_DIR/.build/out/Products/Release)" >&2
+    echo "Error: missing release binary 'Brownie' (checked: ${CANDIDATE_DIRS[*]})" >&2
     exit 1
 fi
 
@@ -36,10 +61,21 @@ if [[ -z "$HOOK_BIN" || ! -f "$HOOK_BIN" ]]; then
     exit 1
 fi
 
+if [[ "$TARGET_ARCH" == "universal" ]] && command -v lipo >/dev/null 2>&1; then
+    for bin_path in "$APP_BIN" "$HOOK_BIN"; do
+        ARCH_INFO="$(lipo -info "$bin_path")"
+        echo "    $ARCH_INFO"
+        if [[ "$ARCH_INFO" != *"arm64"* || "$ARCH_INFO" != *"x86_64"* ]]; then
+            echo "Error: expected universal binary (arm64 + x86_64) for $bin_path, got: $ARCH_INFO" >&2
+            exit 1
+        fi
+    done
+fi
+
 APP_DIR="$ROOT_DIR/build/Brownie.app"
 CONTENTS_DIR="$APP_DIR/Contents"
 
-echo "==> Assembling $APP_DIR..."
+echo "==> Assembling $APP_DIR (v${APP_VERSION}, build ${BUILD_NUMBER}, ${GIT_COMMIT})..."
 rm -rf "$APP_DIR"
 mkdir -p "$CONTENTS_DIR/MacOS" "$CONTENTS_DIR/Helpers" "$CONTENTS_DIR/Resources"
 
@@ -81,7 +117,7 @@ if [[ ! -s "$ICON_PATH" ]]; then
     exit 1
 fi
 
-cat > "$CONTENTS_DIR/Info.plist" <<'EOF'
+cat > "$CONTENTS_DIR/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -99,9 +135,11 @@ cat > "$CONTENTS_DIR/Info.plist" <<'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>${BUILD_NUMBER}</string>
+    <key>BrownieGitCommit</key>
+    <string>${GIT_COMMIT}</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.developer-tools</string>
     <key>LSMinimumSystemVersion</key>

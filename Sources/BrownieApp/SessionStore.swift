@@ -28,10 +28,34 @@ final class SessionStore {
     private(set) var isRemoteBridgeListening: Bool = false
     private(set) var isRemoteExtensionConnected: Bool = false
     private(set) var desktopSyncState: AntigravityDesktopSyncState = .disabled
+    private(set) var updateState: UpdateState = .idle
+    private(set) var dismissedUpdateBuild: Int? = nil
     private(set) var now: Date = Date()
 
     var remoteBridgePort: Int { httpBridge.config.port }
     var remoteBridgeToken: String { httpBridge.config.token }
+    var currentVersionInfo: AppVersionInfo { updater.currentVersion }
+    var availableUpdateManifest: UpdateManifest? {
+        if case .available(let manifest) = updateState {
+            return manifest
+        }
+        return nil
+    }
+    var visibleAvailableUpdate: UpdateManifest? {
+        guard let manifest = availableUpdateManifest,
+              dismissedUpdateBuild != manifest.build else {
+            return nil
+        }
+        return manifest
+    }
+    var isUpdating: Bool {
+        switch updateState {
+        case .downloading, .installing:
+            return true
+        default:
+            return false
+        }
+    }
 
     @ObservationIgnored
     private let socketServer: SocketServer
@@ -39,6 +63,8 @@ final class SessionStore {
     private let httpBridge: LocalHTTPBridge
     @ObservationIgnored
     private let desktopObserver = AntigravityDesktopObserver()
+    @ObservationIgnored
+    private let updater = AppUpdater()
     @ObservationIgnored
     private let audio: AudioManager
     @ObservationIgnored
@@ -52,6 +78,8 @@ final class SessionStore {
     private var isStarted: Bool = false
     @ObservationIgnored
     private var tickTimer: Timer?
+    @ObservationIgnored
+    private var updateCheckTimer: Timer?
     @ObservationIgnored
     private var freedCountDayKey: String = ""
     @ObservationIgnored
@@ -238,6 +266,12 @@ final class SessionStore {
             desktopObserver.start()
         }
 
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard let self, self.isStarted else { return }
+            self.checkForUpdates(manual: false)
+        }
+
         let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.onTick()
@@ -245,12 +279,22 @@ final class SessionStore {
         }
         RunLoop.main.add(timer, forMode: .common)
         tickTimer = timer
+
+        let updateTimer = Timer(timeInterval: 21_600, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.checkForUpdates(manual: false)
+            }
+        }
+        RunLoop.main.add(updateTimer, forMode: .common)
+        updateCheckTimer = updateTimer
     }
 
     func stop() {
         isStarted = false
         tickTimer?.invalidate()
         tickTimer = nil
+        updateCheckTimer?.invalidate()
+        updateCheckTimer = nil
         socketServer.stop()
         httpBridge.stop()
         desktopObserver.stop()
@@ -1070,6 +1114,67 @@ final class SessionStore {
             pasteboard.setString(report, forType: .string)
             self.audio.playSfx(.tack)
             self.showToast("已复制桌面同步诊断信息")
+        }
+    }
+
+    func checkForUpdates(manual: Bool = true) {
+        switch updateState {
+        case .checking, .downloading, .installing:
+            return
+        default:
+            break
+        }
+
+        if manual {
+            updateState = .checking
+            dismissedUpdateBuild = nil
+        }
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let nextState = await self.updater.checkForUpdates(manual: manual)
+            self.updateState = nextState
+
+            guard manual else { return }
+            switch nextState {
+            case .available(let manifest):
+                self.showToast("发现新版本 v\(manifest.version)")
+            case .upToDate:
+                self.showToast("当前已是最新版本")
+            case .failed(let message):
+                self.showToast(message)
+            default:
+                break
+            }
+        }
+    }
+
+    func installAvailableUpdate() {
+        guard let manifest = availableUpdateManifest, !isUpdating else {
+            return
+        }
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let result = await self.updater.installUpdate(
+                manifest,
+                onStateChange: { [weak self] nextState in
+                    self?.updateState = nextState
+                },
+                onBeforeTerminate: { [weak self] in
+                    self?.persistStateSynchronously()
+                }
+            )
+            if case .failed(let message) = result {
+                self.updateState = result
+                self.showToast(message)
+            }
+        }
+    }
+
+    func dismissAvailableUpdateBanner() {
+        if let manifest = availableUpdateManifest {
+            dismissedUpdateBuild = manifest.build
         }
     }
 

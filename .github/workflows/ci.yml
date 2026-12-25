@@ -5,16 +5,80 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-and-test:
     runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Print Swift version
         run: swift --version
       - name: Run unit tests
         run: swift test
-      - name: Build release and bundle .app
-        run: ./Scripts/bundle_app.sh
+      - name: Build universal release and bundle .app
+        run: |
+          BROWNIE_ARCH=universal ./Scripts/bundle_app.sh
+          APP_ARCH="$(lipo -info build/Brownie.app/Contents/MacOS/Brownie)"
+          HOOK_ARCH="$(lipo -info build/Brownie.app/Contents/Helpers/brownie-hook)"
+          echo "$APP_ARCH"
+          echo "$HOOK_ARCH"
+          echo "$APP_ARCH" | grep -q "arm64"
+          echo "$APP_ARCH" | grep -q "x86_64"
+          echo "$HOOK_ARCH" | grep -q "arm64"
+          echo "$HOOK_ARCH" | grep -q "x86_64"
       - name: Smoke-test brownie-hook CLI contract
         run: ./Scripts/demo_events.sh
+      - name: Publish macOS universal release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          BUILD_NUMBER="$(git rev-list --count HEAD)"
+          VERSION="0.1.${BUILD_NUMBER}"
+          TAG="v${VERSION}"
+          COMMIT="$(git rev-parse --short=7 HEAD)"
+          NOTES="$(git log -1 --pretty=%s)"
+          PUBLISHED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          DOWNLOAD_URL="https://github.com/ShuyaCui/Brownie/releases/download/${TAG}/Brownie-macos-universal.zip"
+
+          mkdir -p dist
+          rm -f dist/Brownie-macos-universal.zip dist/update.json
+          ditto -c -k --sequesterRsrc --keepParent build/Brownie.app dist/Brownie-macos-universal.zip
+          SHA256="$(shasum -a 256 dist/Brownie-macos-universal.zip | awk '{print $1}')"
+
+          VERSION="$VERSION" BUILD_NUMBER="$BUILD_NUMBER" COMMIT="$COMMIT" NOTES="$NOTES" \
+          DOWNLOAD_URL="$DOWNLOAD_URL" SHA256="$SHA256" PUBLISHED_AT="$PUBLISHED_AT" \
+          python3 - <<'PY'
+          import json, os
+
+          manifest = {
+              "version": os.environ["VERSION"],
+              "build": int(os.environ["BUILD_NUMBER"]),
+              "commit": os.environ["COMMIT"],
+              "notes": os.environ["NOTES"],
+              "downloadURL": os.environ["DOWNLOAD_URL"],
+              "sha256": os.environ["SHA256"],
+              "publishedAt": os.environ["PUBLISHED_AT"],
+          }
+          with open("dist/update.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          PY
+
+          cat dist/update.json
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release upload "$TAG" dist/Brownie-macos-universal.zip dist/update.json --clobber
+              gh release edit "$TAG" --title "Brownie ${TAG}" --notes "$NOTES" --latest
+          else
+              gh release create "$TAG" dist/Brownie-macos-universal.zip dist/update.json \
+                  --title "Brownie ${TAG}" \
+                  --notes "$NOTES" \
+                  --target "$GITHUB_SHA" \
+                  --latest
+          fi
