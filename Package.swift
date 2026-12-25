@@ -24,7 +24,10 @@ let package = Package(
         .target(
             name: "BrownieCore",
             dependencies: [],
-            path: "Sources/BrownieCore"
+            path: "Sources/BrownieCore",
+            linkerSettings: [
+                .linkedLibrary("sqlite3", .when(platforms: [.macOS]))
+            ]
         ),
         .executableTarget(
             name: "BrownieHook",

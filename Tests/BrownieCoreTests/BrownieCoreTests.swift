@@ -1,5 +1,8 @@
 import XCTest
 import Foundation
+#if canImport(SQLite3)
+import SQLite3
+#endif
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)
@@ -1170,6 +1173,274 @@ final class BrownieCoreTests: XCTestCase {
         )
         XCTAssertTrue(UpdateComparator.isNewer(manifest: validManifest, current: current))
     }
+
+    // MARK: - Conversation Title Resolution
+
+    func testPbtxtTitleParserChineseOctalAndEscapes() {
+        let singleLine = #"title:"Port tds to python" last_user_view_time:{seconds:1788023041 nanos:249000000}"#
+        XCTAssertEqual(ConversationTitleResolver.parsePbtxtTitle(from: singleLine), "Port tds to python")
+
+        let octalChinese = #"title: "\344\277\256\345\244\215\347\231\273\345\275\225\351\241\265""#
+        XCTAssertEqual(ConversationTitleResolver.parsePbtxtTitle(from: octalChinese), "修复登录页")
+
+        let mixedConcat = #"title: "Hello \"Brownie\" " "\344\270\226\347\225\214""#
+        XCTAssertEqual(ConversationTitleResolver.parsePbtxtTitle(from: mixedConcat), #"Hello "Brownie" 世界"#)
+
+        let nonMatching = """
+        subtitle: "Nope"
+        other_title: "Nope"
+        nested {
+          title: "Nested Nope"
+        }
+        metadata: "title: \\"Fake\\""
+        """
+        XCTAssertNil(ConversationTitleResolver.parsePbtxtTitle(from: nonMatching))
+
+        let placeholder = #"title: "Untitled Conversation""#
+        XCTAssertNil(ConversationTitleResolver.parsePbtxtTitle(from: placeholder))
+    }
+
+    func testCodexSessionIndexLatestWinsAndRolloutFallback() throws {
+        let indexContent = """
+        {"id":"thread-1","thread_name":"Initial auto name","updated_at":"2026-12-25T00:00:00Z"}
+        {"id":"thread-2","thread_name":"Other thread","updated_at":"2026-12-25T00:01:00Z"}
+        {"id":"thread-1","thread_name":"修复 LLM 筛选评分脚本","updated_at":"2026-12-25T00:05:00Z"}
+        """
+        let parsed = ConversationTitleResolver.parseCodexSessionIndex(data: Data(indexContent.utf8))
+        XCTAssertEqual(parsed["thread-1"], "修复 LLM 筛选评分脚本")
+        XCTAssertEqual(parsed["thread-2"], "Other thread")
+
+        let temp = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: temp) }
+
+        let rolloutFallbackURL = temp.appendingPathComponent("rollout-fallback.jsonl")
+        let fallbackLines = [
+            #"{"type":"session_meta","payload":{"id":"cx-fall","cwd":"/Users/suya/Projects/app"}}"#,
+            #"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>ctx</environment_context>"}]}}"#,
+            ##"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for repo"}]}}"##,
+            #"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Refactor token refresh logic"}]}}"#
+        ].joined(separator: "\n")
+        try Data(fallbackLines.utf8).write(to: rolloutFallbackURL)
+
+        XCTAssertEqual(
+            ConversationTitleResolver.parseCodexRolloutTitle(from: rolloutFallbackURL),
+            ResolvedConversationTitle(title: "Refactor token refresh logic", source: .prompt)
+        )
+
+        let rolloutMetaURL = temp.appendingPathComponent("rollout-meta.jsonl")
+        let metaLines = [
+            #"{"type":"session_meta","payload":{"id":"cx-meta","thread_name":"Real Thread Title"}}"#,
+            #"{"type":"event_msg","payload":{"type":"user_message","message":"Ignored prompt"}}"#
+        ].joined(separator: "\n")
+        try Data(metaLines.utf8).write(to: rolloutMetaURL)
+
+        XCTAssertEqual(
+            ConversationTitleResolver.parseCodexRolloutTitle(from: rolloutMetaURL),
+            ResolvedConversationTitle(title: "Real Thread Title", source: .canonical)
+        )
+
+        let customCodexHome = temp.appendingPathComponent("custom-codex", isDirectory: true)
+        let customTranscript = customCodexHome
+            .appendingPathComponent("sessions/2026/12/25/rollout-abc.jsonl").path
+        let homes = ConversationTitleResolver.resolveCodexHomes(
+            transcriptPath: customTranscript,
+            environment: [:],
+            homeDirectory: temp
+        )
+        XCTAssertEqual(homes.first?.standardizedFileURL.path, customCodexHome.standardizedFileURL.path)
+        XCTAssertTrue(homes.contains(where: { $0.standardizedFileURL.path == temp.appendingPathComponent(".codex").standardizedFileURL.path }))
+    }
+
+    func testAntigravitySubagentFilteringAndTranscriptTitle() throws {
+        let subagentPayload = Data("""
+        {
+          "conversationId": "sub-123",
+          "rootConversationId": "root-456",
+          "hookEventName": "Stop",
+          "terminationReason": "NO_TOOL_CALL",
+          "fullyIdle": true
+        }
+        """.utf8)
+        XCTAssertNil(HookNormalizer.normalize(source: .antigravity, eventName: "Stop", stdinData: subagentPayload))
+
+        let rootPayload = Data("""
+        {
+          "conversationId": "root-456",
+          "rootConversationId": "root-456",
+          "hookEventName": "PreInvocation",
+          "invocationNum": 0,
+          "lastUserInput": "2+3",
+          "transcriptPath": "/Users/dev/.gemini/antigravity/brain/root-456/.system_generated/logs/transcript.jsonl",
+          "conversationTitle": "算术调试对话"
+        }
+        """.utf8)
+        let rootEvent = try XCTUnwrap(HookNormalizer.normalize(source: .antigravity, eventName: "PreInvocation", stdinData: rootPayload))
+        XCTAssertEqual(rootEvent.sessionId, "root-456")
+        XCTAssertEqual(rootEvent.transcriptPath, "/Users/dev/.gemini/antigravity/brain/root-456/.system_generated/logs/transcript.jsonl")
+        XCTAssertEqual(rootEvent.conversationTitle, "算术调试对话")
+
+        let noRootPayload = Data("""
+        {
+          "conversationId": "solo-789",
+          "hookEventName": "PreInvocation",
+          "invocationNum": 0,
+          "lastUserInput": "检查 CI 配置"
+        }
+        """.utf8)
+        let soloEvent = try XCTUnwrap(HookNormalizer.normalize(source: .antigravity, eventName: "PreInvocation", stdinData: noRootPayload))
+        XCTAssertEqual(soloEvent.sessionId, "solo-789")
+
+        let temp = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let transcriptURL = temp.appendingPathComponent("transcript.jsonl")
+        let transcript = [
+            #"{"step_index":0,"type":"SYSTEM_MESSAGE","source":"system","content":"boot"}"#,
+            #"{"step_index":1,"type":"USER_INPUT","source":"user","content":"<environment_context>x</environment_context>\n<USER_REQUEST>\nFix SwiftUI floating window\n</USER_REQUEST>"}"#
+        ].joined(separator: "\n")
+        try Data(transcript.utf8).write(to: transcriptURL)
+
+        XCTAssertEqual(
+            ConversationTitleResolver.parseAntigravityTranscriptTitle(from: transcriptURL),
+            ResolvedConversationTitle(title: "Fix SwiftUI floating window", source: .prompt)
+        )
+    }
+
+    func testSessionRecordTitleSourceBackwardCompatDecoding() throws {
+        func decodeLegacy(title: String, isTitleCustom: Bool, cwd: String?) throws -> SessionRecord {
+            var dict: [String: Any] = [
+                "id": "legacy-1",
+                "source": "codex",
+                "title": title,
+                "isTitleCustom": isTitleCustom,
+                "status": "running",
+                "startedAt": "2026-12-25T00:00:00Z",
+                "lastEventAt": "2026-12-25T00:00:00Z",
+                "diffFiles": [],
+                "totalAdded": 0,
+                "totalDeleted": 0,
+                "isArchived": false
+            ]
+            if let cwd {
+                dict["cwd"] = cwd
+            }
+            let data = try JSONSerialization.data(withJSONObject: dict)
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            return try decoder.decode(SessionRecord.self, from: data)
+        }
+
+        let custom = try decodeLegacy(title: "My Name", isTitleCustom: true, cwd: "/Users/suya/Projects/foo")
+        XCTAssertEqual(custom.titleSource, .custom)
+        XCTAssertNil(custom.transcriptPath)
+
+        let truncatedFolder = try decodeLegacy(
+            title: "llm-intelligence-sc…",
+            isTitleCustom: false,
+            cwd: "/Users/suya/Projects/llm-intelligence-screening"
+        )
+        XCTAssertEqual(truncatedFolder.titleSource, .fallback)
+
+        let promptTitle = try decodeLegacy(title: "2+3", isTitleCustom: false, cwd: "/Users/suya/Projects/foo")
+        XCTAssertEqual(promptTitle.titleSource, .prompt)
+
+        let defaultFallback = try decodeLegacy(title: "新任务", isTitleCustom: false, cwd: nil)
+        XCTAssertEqual(defaultFallback.titleSource, .fallback)
+    }
+
+    func testConversationTitleResolverEndToEndWithSQLite() async throws {
+        let fm = FileManager.default
+        let tempHome = try makeTempDirectory()
+        defer { try? fm.removeItem(at: tempHome) }
+
+        let codexDir = tempHome.appendingPathComponent(".codex", isDirectory: true)
+        let agDir = tempHome.appendingPathComponent(".gemini/antigravity", isDirectory: true)
+        let agAnnotations = agDir.appendingPathComponent("annotations", isDirectory: true)
+        let agTranscriptLogs = agDir.appendingPathComponent("brain/ag-trans/.system_generated/logs", isDirectory: true)
+
+        try fm.createDirectory(at: codexDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: agAnnotations, withIntermediateDirectories: true)
+        try fm.createDirectory(at: agTranscriptLogs, withIntermediateDirectories: true)
+
+        let indexURL = codexDir.appendingPathComponent("session_index.jsonl")
+        let indexData = Data("""
+        {"id":"cx-indexed","thread_name":"Old Index Name"}
+        {"id":"cx-indexed","thread_name":"Renamed Index Title"}
+        """.utf8)
+        try indexData.write(to: indexURL)
+
+        let pbtxtURL = agAnnotations.appendingPathComponent("ag-annotated.pbtxt")
+        let pbtxtData = Data(#"title: "\344\274\230\345\214\226\346\240\207\351\242\230\345\220\214\346\255\245""#.utf8)
+        try pbtxtData.write(to: pbtxtURL)
+
+        let agTranscriptURL = agTranscriptLogs.appendingPathComponent("transcript.jsonl")
+        let agTranscriptData = Data(#"{"step_index":0,"type":"USER_INPUT","source":"user","content":"<USER_REQUEST>Build menu bar widget</USER_REQUEST>"}"#.utf8)
+        try agTranscriptData.write(to: agTranscriptURL)
+
+        #if canImport(SQLite3)
+        let codexDB = codexDir.appendingPathComponent("state_5.sqlite")
+        try executeSQL(at: codexDB, statements: [
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, first_user_message TEXT);",
+            "INSERT INTO threads (id, title, first_user_message) VALUES ('cx-indexed', 'Stale SQLite Title', 'first msg');",
+            "INSERT INTO threads (id, title, first_user_message) VALUES ('cx-sqlite-canon', 'LLM Intelligence Screening Audit', 'Run initial screening');",
+            "INSERT INTO threads (id, title, first_user_message) VALUES ('cx-sqlite-raw', 'Run initial screening prompt', 'Run initial screening prompt');"
+        ])
+
+        let agDB = agDir.appendingPathComponent("conversation_summaries.db")
+        try executeSQL(at: agDB, statements: [
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT);",
+            "INSERT INTO conversation_summaries (conversation_id, title) VALUES ('ag-annotated', 'Old DB Title');",
+            "INSERT INTO conversation_summaries (conversation_id, title) VALUES ('ag-db-only', 'Remote Agent Task Name');"
+        ])
+        #endif
+
+        let resolver = ConversationTitleResolver(homeDirectory: tempHome, environment: [:])
+
+        // Codex session_index.jsonl wins over SQLite.
+        let cxIndexed = await resolver.resolve(TitleLookupRequest(sessionId: "cx-indexed", source: .codex))
+        XCTAssertEqual(cxIndexed, ResolvedConversationTitle(title: "Renamed Index Title", source: .canonical))
+
+        // Antigravity annotations/*.pbtxt wins over SQLite.
+        let agAnnotated = await resolver.resolve(TitleLookupRequest(sessionId: "ag-annotated", source: .antigravity))
+        XCTAssertEqual(agAnnotated, ResolvedConversationTitle(title: "优化标题同步", source: .canonical))
+
+        // Antigravity transcript fallback extracts first USER_REQUEST as .prompt.
+        let agTranscript = await resolver.resolve(TitleLookupRequest(sessionId: "ag-trans", source: .antigravity))
+        XCTAssertEqual(agTranscript, ResolvedConversationTitle(title: "Build menu bar widget", source: .prompt))
+
+        #if canImport(SQLite3)
+        let cxCanon = await resolver.resolve(TitleLookupRequest(sessionId: "cx-sqlite-canon", source: .codex))
+        XCTAssertEqual(cxCanon, ResolvedConversationTitle(title: "LLM Intelligence Screening Audit", source: .canonical))
+
+        let cxRaw = await resolver.resolve(TitleLookupRequest(sessionId: "cx-sqlite-raw", source: .codex))
+        XCTAssertEqual(cxRaw, ResolvedConversationTitle(title: "Run initial screening prompt", source: .prompt))
+
+        let agDBOnly = await resolver.resolve(TitleLookupRequest(sessionId: "ag-db-only", source: .antigravity))
+        XCTAssertEqual(agDBOnly, ResolvedConversationTitle(title: "Remote Agent Task Name", source: .canonical))
+        #endif
+    }
+
+    #if canImport(SQLite3)
+    private func executeSQL(at dbURL: URL, statements: [String]) throws {
+        var db: OpaquePointer?
+        let rc = sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil)
+        guard rc == SQLITE_OK, let opened = db else {
+            if let db { sqlite3_close(db) }
+            XCTFail("Failed to create temp sqlite db at \(dbURL.path): rc=\(rc)")
+            return
+        }
+        defer { sqlite3_close(opened) }
+        for sql in statements {
+            var errMsg: UnsafeMutablePointer<CChar>?
+            let execRC = sqlite3_exec(opened, sql, nil, nil, &errMsg)
+            if execRC != SQLITE_OK {
+                let message = errMsg.map { String(cString: $0) } ?? "unknown"
+                sqlite3_free(errMsg)
+                XCTFail("SQL failed (\(execRC)): \(sql) -> \(message)")
+                return
+            }
+        }
+    }
+    #endif
 
     // MARK: - Test Helpers
 

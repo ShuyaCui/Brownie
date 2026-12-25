@@ -24,6 +24,89 @@ public enum TaskTitleExtractor {
         return defaultFallbackTitle
     }
 
+    private static let placeholderConversationTitles: Set<String> = [
+        "untitled",
+        "untitled conversation",
+        "new conversation",
+        "new chat",
+        "antigravity cli conversation",
+        "新对话"
+    ]
+
+    private static let bootstrapNoiseTagNames: [String] = [
+        "environment_context",
+        "permissions instructions",
+        "INSTRUCTIONS",
+        "user_instructions",
+        "codex reminder",
+        "collaboration_mode",
+        "turn_aborted"
+    ]
+
+    private static let userRequestBlockRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>"#,
+        options: []
+    )
+
+    private static let bootstrapTagRegexes: [NSRegularExpression] = bootstrapNoiseTagNames.compactMap { name in
+        let escaped = NSRegularExpression.escapedPattern(for: name)
+        return try? NSRegularExpression(
+            pattern: "<\(escaped)(?:\\s[^>]*)?>[\\s\\S]*?</\(escaped)>",
+            options: [.caseInsensitive]
+        )
+    }
+
+    public static func cleanConversationTitle(_ raw: String?, maxLength: Int = 80) -> String? {
+        guard let raw else { return nil }
+        let collapsed = collapseWhitespace(raw)
+        guard !collapsed.isEmpty else { return nil }
+        if placeholderConversationTitles.contains(collapsed.lowercased()) {
+            return nil
+        }
+        return truncate(collapsed, maxLength: max(1, maxLength))
+    }
+
+    public static func extractFromPromptOnly(_ prompt: String?, maxLength: Int = 40) -> String? {
+        guard let prompt else { return nil }
+        let stripped = stripBootstrapNoise(from: prompt)
+        guard !stripped.isEmpty else { return nil }
+        let cleaned = cleanPrompt(stripped)
+        guard !cleaned.isEmpty else { return nil }
+        return truncate(cleaned, maxLength: max(1, maxLength))
+    }
+
+    public static func stripBootstrapNoise(from text: String) -> String {
+        var working = text
+
+        if let regex = userRequestBlockRegex {
+            let fullRange = NSRange(working.startIndex..., in: working)
+            let matches = regex.matches(in: working, options: [], range: fullRange)
+            for match in matches {
+                if let bodyRange = Range(match.range(at: 1), in: working) {
+                    let body = working[bodyRange].trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !body.isEmpty {
+                        working = body
+                        break
+                    }
+                }
+            }
+        }
+
+        for regex in bootstrapTagRegexes {
+            let range = NSRange(working.startIndex..., in: working)
+            working = regex.stringByReplacingMatches(in: working, options: [], range: range, withTemplate: " ")
+        }
+
+        let trimmed = working.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return ""
+        }
+        if trimmed.hasPrefix("# AGENTS.md") {
+            return ""
+        }
+        return trimmed
+    }
+
     private static func cleanPrompt(_ prompt: String) -> String {
         let withoutFences = stripFencedCodeBlocks(from: prompt)
         let lines = withoutFences

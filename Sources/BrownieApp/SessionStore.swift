@@ -102,6 +102,14 @@ final class SessionStore {
     private var desktopIdleStreakBySessionId: [String: Int] = [:]
     @ObservationIgnored
     private var desktopCanonicalTitles: [String: String] = [:]
+    @ObservationIgnored
+    private let titleResolver = ConversationTitleResolver()
+    @ObservationIgnored
+    private var titleRefreshTickCounter: Int = 0
+    @ObservationIgnored
+    private var isTitleRefreshInFlight: Bool = false
+    @ObservationIgnored
+    private var lastTitleLookupAtBySession: [String: Date] = [:]
 
     private static let dayFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -266,6 +274,8 @@ final class SessionStore {
             desktopObserver.start()
         }
 
+        refreshActiveConversationTitles(force: true)
+
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 4_000_000_000)
             guard let self, self.isStarted else { return }
@@ -383,11 +393,25 @@ final class SessionStore {
             if let deepLinkURL = event.deepLinkURL, !deepLinkURL.isEmpty {
                 record.deepLinkURL = deepLinkURL
             }
+            if let transcriptPath = event.transcriptPath, !transcriptPath.isEmpty {
+                record.transcriptPath = transcriptPath
+            }
             record.isRemote = record.isRemote || event.isRemote
             record.lastEventAt = event.timestamp
 
-            if event.shouldUpdateTitle && !record.isTitleCustom {
-                record.title = TaskTitleExtractor.extract(prompt: event.promptText, cwd: record.cwd)
+            if !record.isTitleCustom && record.titleSource != .custom {
+                if let canonicalTitle = TaskTitleExtractor.cleanConversationTitle(event.conversationTitle) {
+                    record.title = canonicalTitle
+                    record.titleSource = .canonical
+                } else if record.titleSource == .fallback {
+                    if let promptTitle = TaskTitleExtractor.extractFromPromptOnly(event.promptText, maxLength: 40) {
+                        record.title = promptTitle
+                        record.titleSource = .prompt
+                    } else if record.title == TaskTitleExtractor.defaultFallbackTitle,
+                              let cwd = record.cwd, !cwd.isEmpty {
+                        record.title = TaskTitleExtractor.extract(prompt: nil, cwd: cwd, maxLength: 40)
+                    }
+                }
             }
 
             record.status = event.status
@@ -426,10 +450,23 @@ final class SessionStore {
                 initialPending = nil
             }
 
+            let initialTitle: String
+            let initialSource: TitleSource
+            if let canonicalTitle = TaskTitleExtractor.cleanConversationTitle(event.conversationTitle) {
+                initialTitle = canonicalTitle
+                initialSource = .canonical
+            } else if let promptTitle = TaskTitleExtractor.extractFromPromptOnly(event.promptText, maxLength: 40) {
+                initialTitle = promptTitle
+                initialSource = .prompt
+            } else {
+                initialTitle = TaskTitleExtractor.extract(prompt: nil, cwd: event.cwd, maxLength: 40)
+                initialSource = .fallback
+            }
+
             let newRecord = SessionRecord(
                 id: event.sessionId,
                 source: event.source,
-                title: TaskTitleExtractor.extract(prompt: event.promptText, cwd: event.cwd),
+                title: initialTitle,
                 isTitleCustom: false,
                 cwd: event.cwd,
                 targetApp: event.clientApp,
@@ -443,7 +480,9 @@ final class SessionStore {
                 totalDeleted: 0,
                 isArchived: false,
                 deepLinkURL: event.deepLinkURL,
-                isRemote: event.isRemote
+                isRemote: event.isRemote,
+                titleSource: initialSource,
+                transcriptPath: event.transcriptPath
             )
             sessions.append(newRecord)
             updatedRecord = newRecord
@@ -465,6 +504,17 @@ final class SessionStore {
         pruneReturnStack()
         audio.setLullabyMode(activeSessions.isEmpty)
         persistState()
+
+        if !updatedRecord.isTitleCustom
+            && updatedRecord.titleSource != .custom
+            && !updatedRecord.isRemote
+            && !updatedRecord.id.hasPrefix("demo-") {
+            let shouldForce = (existingIndex == nil)
+                || event.shouldUpdateTitle
+                || event.status == .done
+                || updatedRecord.titleSource == .fallback
+            scheduleTitleResolution(for: updatedRecord, force: shouldForce)
+        }
     }
 
     private func handleStatusTransition(to status: AgentStatus, record: SessionRecord) {
@@ -545,6 +595,15 @@ final class SessionStore {
                 (!normConvTitle.isEmpty && DesktopSidebarParser.normalizeTitleForMatching(local.title) == normConvTitle)
             }) {
                 desktopCanonicalTitles[localMatch.id] = conv.title
+                if let canonicalTitle = TaskTitleExtractor.cleanConversationTitle(conv.title),
+                   let idx = sessions.firstIndex(where: { $0.id == localMatch.id }),
+                   !sessions[idx].isTitleCustom,
+                   sessions[idx].titleSource != .custom,
+                   (sessions[idx].titleSource != .canonical || sessions[idx].title != canonicalTitle) {
+                    sessions[idx].title = canonicalTitle
+                    sessions[idx].titleSource = .canonical
+                    persistState()
+                }
                 continue
             }
 
@@ -563,12 +622,13 @@ final class SessionStore {
 
                 trackedDesktopSessionIds.insert(conv.sessionId)
 
-                let extractedTitle = TaskTitleExtractor.extract(prompt: conv.title, cwd: nil)
+                let extractedTitle = TaskTitleExtractor.cleanConversationTitle(conv.title)
+                    ?? TaskTitleExtractor.extract(prompt: conv.title, cwd: nil, maxLength: 40)
                 let isNewOrUnarchiving = (existing == nil || existing?.isArchived == true)
                 let statusChanged = existing?.status != conv.status
                 let desiredPending: String? = (conv.status == .waiting) ? conv.pendingCommand : existing?.pendingCommand
                 let pendingChanged = (conv.status == .waiting && desiredPending != existing?.pendingCommand)
-                let titleChanged = existing.map { !$0.isTitleCustom && $0.title != extractedTitle } ?? false
+                let titleChanged = existing.map { !$0.isTitleCustom && $0.titleSource != .custom && ($0.titleSource != .canonical || $0.title != extractedTitle) } ?? false
 
                 if isNewOrUnarchiving || statusChanged || pendingChanged || titleChanged {
                     let event = HookEvent(
@@ -584,7 +644,8 @@ final class SessionStore {
                         shouldUpdateTitle: isNewOrUnarchiving || titleChanged,
                         clientApp: "Antigravity",
                         deepLinkURL: conv.deepLinkURL ?? existing?.deepLinkURL,
-                        isRemote: conv.isRemote
+                        isRemote: conv.isRemote,
+                        conversationTitle: conv.title
                     )
                     ingestEvent(event, ignoreEnabledToggle: false)
                 }
@@ -871,6 +932,7 @@ final class SessionStore {
         }
         sessions[index].title = trimmed
         sessions[index].isTitleCustom = true
+        sessions[index].titleSource = .custom
         persistState()
     }
 
@@ -1263,7 +1325,8 @@ final class SessionStore {
                 promptText: "体验测试任务 #\(testEventCounter)",
                 status: .running,
                 timestamp: Date(),
-                shouldUpdateTitle: true
+                shouldUpdateTitle: true,
+                conversationTitle: "体验测试任务 #\(testEventCounter)"
             )
         }
 
@@ -1337,6 +1400,96 @@ final class SessionStore {
             isRemoteExtensionConnected = active
         }
         if ensureTodayDayKey() {
+            persistState()
+        }
+        titleRefreshTickCounter += 1
+        if titleRefreshTickCounter % 4 == 0 {
+            refreshActiveConversationTitles(force: false)
+        }
+    }
+
+    private func scheduleTitleResolution(for record: SessionRecord, force: Bool) {
+        let nowDate = Date()
+        if !force,
+           let last = lastTitleLookupAtBySession[record.id],
+           nowDate.timeIntervalSince(last) < 2.0 {
+            return
+        }
+        lastTitleLookupAtBySession[record.id] = nowDate
+        let request = TitleLookupRequest(
+            sessionId: record.id,
+            source: record.source,
+            transcriptPath: record.transcriptPath
+        )
+        let resolver = titleResolver
+        Task { @MainActor [weak self] in
+            guard let resolved = await resolver.resolve(request) else { return }
+            self?.applyResolvedTitles([request.sessionId: resolved])
+        }
+    }
+
+    private func refreshActiveConversationTitles(force: Bool) {
+        guard !isTitleRefreshInFlight else { return }
+        let nowDate = Date()
+        var requests: [TitleLookupRequest] = []
+
+        for record in sessions {
+            guard !record.isArchived,
+                  record.status != .freeing,
+                  !record.isTitleCustom,
+                  record.titleSource != .custom,
+                  !record.isRemote,
+                  !record.id.hasPrefix("demo-") else {
+                continue
+            }
+            if !force,
+               let last = lastTitleLookupAtBySession[record.id],
+               nowDate.timeIntervalSince(last) < 2.0 {
+                continue
+            }
+            lastTitleLookupAtBySession[record.id] = nowDate
+            requests.append(
+                TitleLookupRequest(
+                    sessionId: record.id,
+                    source: record.source,
+                    transcriptPath: record.transcriptPath
+                )
+            )
+        }
+
+        guard !requests.isEmpty else { return }
+        isTitleRefreshInFlight = true
+        let resolver = titleResolver
+        Task { @MainActor [weak self] in
+            let resolvedMap = await resolver.resolveBatch(requests)
+            guard let self else { return }
+            self.isTitleRefreshInFlight = false
+            self.applyResolvedTitles(resolvedMap)
+        }
+    }
+
+    private func applyResolvedTitles(_ resolvedMap: [String: ResolvedConversationTitle]) {
+        guard !resolvedMap.isEmpty else { return }
+        var didChange = false
+        for index in sessions.indices {
+            let record = sessions[index]
+            guard !record.isTitleCustom,
+                  record.titleSource != .custom,
+                  let resolved = resolvedMap[record.id] else {
+                continue
+            }
+            let shouldUpgradeCanonical = resolved.source == .canonical
+                && (record.titleSource != .canonical || record.title != resolved.title)
+            let shouldUpgradeFallback = resolved.source == .prompt
+                && record.titleSource == .fallback
+                && record.title != resolved.title
+            if shouldUpgradeCanonical || shouldUpgradeFallback {
+                sessions[index].title = resolved.title
+                sessions[index].titleSource = resolved.source
+                didChange = true
+            }
+        }
+        if didChange {
             persistState()
         }
     }

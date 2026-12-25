@@ -64,10 +64,23 @@ public enum HookNormalizer {
             return nil
         }
 
-        let explicitSessionId = firstNonEmptyString(in: json, keys: ["conversationId", "sessionId", "session_id"])
+        let rawConversationId = firstNonEmptyString(in: json, keys: ["conversationId", "sessionId", "session_id"])
+        let rootConversationId = firstNonEmptyString(in: json, keys: ["rootConversationId", "root_conversation_id"])
+        if let rawConversationId, let rootConversationId, rawConversationId != rootConversationId {
+            return nil
+        }
+        let explicitSessionId = rawConversationId ?? rootConversationId
         let cwd = firstNonEmptyString(in: json, keys: ["cwd"])
             ?? firstNonEmptyStringInArray(in: json, key: "workspacePaths")
         let promptText = firstNonEmptyString(in: json, keys: ["lastUserInput", "prompt"])
+        let transcriptPath = firstNonEmptyString(
+            in: json,
+            keys: ["transcriptPath", "transcript_path", "artifactDirectoryPath", "artifact_directory_path"]
+        )
+        let conversationTitle = firstNonEmptyString(
+            in: json,
+            keys: ["conversationTitle", "conversation_title", "sessionTitle", "session_title", "title"]
+        )
         let deepLinkURL = firstNonEmptyString(in: json, keys: deepLinkKeys)
         let isRemote = firstBool(in: json, keys: ["is_remote", "isRemote"]) ?? false
 
@@ -140,7 +153,9 @@ public enum HookNormalizer {
             shouldUpdateTitle: shouldUpdateTitle,
             clientApp: nonEmpty(clientApp),
             deepLinkURL: deepLinkURL,
-            isRemote: isRemote
+            isRemote: isRemote,
+            conversationTitle: conversationTitle,
+            transcriptPath: transcriptPath
         )
     }
 
@@ -166,6 +181,14 @@ public enum HookNormalizer {
         let promptText = extractPromptText(
             from: json,
             keys: ["prompt", "last_user_prompt", "lastUserPrompt", "input-messages", "input_messages", "inputMessages"]
+        )
+        let transcriptPath = firstNonEmptyString(
+            in: json,
+            keys: ["transcript_path", "transcriptPath", "rollout_path", "rolloutPath"]
+        )
+        let conversationTitle = firstNonEmptyString(
+            in: json,
+            keys: ["thread_name", "threadName", "conversation_title", "conversationTitle", "session_title", "sessionTitle", "title"]
         )
         let assistantSummary = firstNonEmptyString(
             in: json,
@@ -226,7 +249,9 @@ public enum HookNormalizer {
             shouldUpdateTitle: shouldUpdateTitle,
             clientApp: nonEmpty(clientApp),
             deepLinkURL: deepLinkURL,
-            isRemote: isRemote
+            isRemote: isRemote,
+            conversationTitle: conversationTitle,
+            transcriptPath: transcriptPath
         )
     }
 

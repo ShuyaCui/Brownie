@@ -289,7 +289,8 @@ public struct BridgeEventPayload: Codable, Sendable, Equatable {
             shouldUpdateTitle: trimmedTitle != nil,
             clientApp: trimmedClientApp,
             deepLinkURL: BridgeProtocol.nonEmpty(deepLinkURL),
-            isRemote: isRemote ?? true
+            isRemote: isRemote ?? true,
+            conversationTitle: trimmedTitle
         )
     }
 }

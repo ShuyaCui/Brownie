@@ -36,6 +36,13 @@ public struct DiffFileStat: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
+public enum TitleSource: String, Codable, Sendable, Equatable {
+    case fallback
+    case prompt
+    case canonical
+    case custom
+}
+
 public struct HookEvent: Codable, Sendable, Equatable {
     public let source: AgentSource
     public let eventName: String
@@ -50,6 +57,8 @@ public struct HookEvent: Codable, Sendable, Equatable {
     public let clientApp: String?
     public let deepLinkURL: String?
     public let isRemote: Bool
+    public let conversationTitle: String?
+    public let transcriptPath: String?
 
     public init(
         source: AgentSource,
@@ -64,7 +73,9 @@ public struct HookEvent: Codable, Sendable, Equatable {
         shouldUpdateTitle: Bool = false,
         clientApp: String? = nil,
         deepLinkURL: String? = nil,
-        isRemote: Bool = false
+        isRemote: Bool = false,
+        conversationTitle: String? = nil,
+        transcriptPath: String? = nil
     ) {
         self.source = source
         self.eventName = eventName
@@ -79,6 +90,8 @@ public struct HookEvent: Codable, Sendable, Equatable {
         self.clientApp = clientApp
         self.deepLinkURL = deepLinkURL
         self.isRemote = isRemote
+        self.conversationTitle = conversationTitle
+        self.transcriptPath = transcriptPath
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -95,6 +108,8 @@ public struct HookEvent: Codable, Sendable, Equatable {
         case clientApp
         case deepLinkURL
         case isRemote
+        case conversationTitle
+        case transcriptPath
     }
 
     public init(from decoder: Decoder) throws {
@@ -112,6 +127,8 @@ public struct HookEvent: Codable, Sendable, Equatable {
         self.clientApp = try container.decodeIfPresent(String.self, forKey: .clientApp)
         self.deepLinkURL = try container.decodeIfPresent(String.self, forKey: .deepLinkURL)
         self.isRemote = try container.decodeIfPresent(Bool.self, forKey: .isRemote) ?? false
+        self.conversationTitle = try container.decodeIfPresent(String.self, forKey: .conversationTitle)
+        self.transcriptPath = try container.decodeIfPresent(String.self, forKey: .transcriptPath)
     }
 }
 
@@ -120,6 +137,8 @@ public struct SessionRecord: Codable, Sendable, Equatable, Identifiable {
     public var source: AgentSource
     public var title: String
     public var isTitleCustom: Bool
+    public var titleSource: TitleSource
+    public var transcriptPath: String?
     public var cwd: String?
     public var targetApp: String?
     public var status: AgentStatus
@@ -151,12 +170,16 @@ public struct SessionRecord: Codable, Sendable, Equatable, Identifiable {
         totalDeleted: Int = 0,
         isArchived: Bool = false,
         deepLinkURL: String? = nil,
-        isRemote: Bool = false
+        isRemote: Bool = false,
+        titleSource: TitleSource? = nil,
+        transcriptPath: String? = nil
     ) {
         self.id = id
         self.source = source
         self.title = title
         self.isTitleCustom = isTitleCustom
+        self.titleSource = titleSource ?? (isTitleCustom ? .custom : .prompt)
+        self.transcriptPath = transcriptPath
         self.cwd = cwd
         self.targetApp = targetApp
         self.status = status
@@ -177,6 +200,8 @@ public struct SessionRecord: Codable, Sendable, Equatable, Identifiable {
         case source
         case title
         case isTitleCustom
+        case titleSource
+        case transcriptPath
         case cwd
         case targetApp
         case status
@@ -198,6 +223,7 @@ public struct SessionRecord: Codable, Sendable, Equatable, Identifiable {
         self.source = try container.decode(AgentSource.self, forKey: .source)
         self.title = try container.decode(String.self, forKey: .title)
         self.isTitleCustom = try container.decode(Bool.self, forKey: .isTitleCustom)
+        self.transcriptPath = try container.decodeIfPresent(String.self, forKey: .transcriptPath)
         self.cwd = try container.decodeIfPresent(String.self, forKey: .cwd)
         self.targetApp = try container.decodeIfPresent(String.self, forKey: .targetApp)
         self.status = try container.decode(AgentStatus.self, forKey: .status)
@@ -211,6 +237,20 @@ public struct SessionRecord: Codable, Sendable, Equatable, Identifiable {
         self.isArchived = try container.decode(Bool.self, forKey: .isArchived)
         self.deepLinkURL = try container.decodeIfPresent(String.self, forKey: .deepLinkURL)
         self.isRemote = try container.decodeIfPresent(Bool.self, forKey: .isRemote) ?? false
+
+        if let decodedTitleSource = try container.decodeIfPresent(TitleSource.self, forKey: .titleSource) {
+            self.titleSource = decodedTitleSource
+        } else if self.isTitleCustom {
+            self.titleSource = .custom
+        } else if self.title == TaskTitleExtractor.defaultFallbackTitle {
+            self.titleSource = .fallback
+        } else if let cwd = self.cwd, !cwd.isEmpty,
+                  (self.title == TaskTitleExtractor.extract(prompt: nil, cwd: cwd, maxLength: 20) ||
+                   self.title == TaskTitleExtractor.extract(prompt: nil, cwd: cwd, maxLength: 40)) {
+            self.titleSource = .fallback
+        } else {
+            self.titleSource = .prompt
+        }
     }
 }
 
