@@ -19,6 +19,9 @@ final class SessionStore {
     var activeFocusSessionId: String? = nil
     var returnStack: ReturnBreadcrumbStack = ReturnBreadcrumbStack()
     var statusMessage: String? = nil
+    var editingTitleSessionId: String? = nil
+    var draftTitle: String = ""
+    var freeingStartedAt: [String: Date] = [:]
 
     private(set) var isAntigravityHookInstalled: Bool = false
     private(set) var isCodexHookInstalled: Bool = false
@@ -263,6 +266,7 @@ final class SessionStore {
                 if record.status == .freeing {
                     _ = nextToken(&freeingTokens, for: event.sessionId)
                     pokeBubbles.removeValue(forKey: event.sessionId)
+                    freeingStartedAt.removeValue(forKey: event.sessionId)
                 }
                 record.startedAt = event.timestamp
                 record.endedAt = nil
@@ -518,10 +522,15 @@ final class SessionStore {
         audio.playSfx(.sock)
         sessions[index].status = .freeing
         sessions[index].pendingCommand = nil
+        freeingStartedAt[sessionId] = Date()
 
         pokeBubbles[sessionId] = "Free!! 🎉"
         _ = nextToken(&bubbleTokens, for: sessionId)
 
+        if editingTitleSessionId == sessionId {
+            editingTitleSessionId = nil
+            draftTitle = ""
+        }
         if expandedId == sessionId {
             expandedId = nil
         }
@@ -546,6 +555,7 @@ final class SessionStore {
             }
             self.pokeBubbles.removeValue(forKey: sessionId)
             self.squishedIds.remove(sessionId)
+            self.freeingStartedAt.removeValue(forKey: sessionId)
 
             self.ensureTodayDayKey()
             self.freedTodayCount += 1
@@ -787,12 +797,12 @@ final class SessionStore {
 
         if isStarted && settings.antigravityEnabled {
             let targetSocketPath = socketServer.socketPath
-            Task.detached(priority: .utility) { [weak self] in
-                let sent = SocketClient.send(event: event, socketPath: targetSocketPath, timeoutMs: 80)
+            Task { @MainActor [weak self] in
+                let sent = await Task.detached(priority: .utility) {
+                    SocketClient.send(event: event, socketPath: targetSocketPath, timeoutMs: 80)
+                }.value
                 if !sent {
-                    await MainActor.run {
-                        self?.ingestEvent(event, ignoreEnabledToggle: true)
-                    }
+                    self?.ingestEvent(event, ignoreEnabledToggle: true)
                 }
             }
         } else {

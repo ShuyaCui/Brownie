@@ -148,28 +148,33 @@ final class SpotlightNotePanelController: NSObject, NSWindowDelegate {
         guard localKeyMonitor == nil else { return }
 
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            MainActor.assumeIsolated { () -> NSEvent? in
+            let windowNumber = event.windowNumber
+            let keyCode = event.keyCode
+            let hasDisallowedModifiers = !event.modifierFlags.intersection([.command, .control, .option]).isEmpty
+            let isShiftPressed = event.modifierFlags.contains(.shift)
+
+            let shouldConsume = MainActor.assumeIsolated { () -> Bool in
                 guard let self,
                       let panel = self.panel,
                       panel.isVisible,
-                      event.window === panel else {
-                    return event
+                      panel.windowNumber == windowNumber else {
+                    return false
                 }
 
-                let disallowedModifiers = event.modifierFlags.intersection([.command, .control, .option])
-                if event.keyCode == Self.escapeKeyCode && disallowedModifiers.isEmpty {
+                if keyCode == Self.escapeKeyCode && !hasDisallowedModifiers {
                     self.dismiss()
-                    return nil
+                    return true
                 }
 
-                if event.keyCode == Self.tabKeyCode && disallowedModifiers.isEmpty {
-                    let forward = !event.modifierFlags.contains(.shift)
-                    self.viewModel.cycleScope(forward: forward)
-                    return nil
+                if keyCode == Self.tabKeyCode && !hasDisallowedModifiers {
+                    self.viewModel.cycleScope(forward: !isShiftPressed)
+                    return true
                 }
 
-                return event
+                return false
             }
+
+            return shouldConsume ? nil : event
         }
     }
 

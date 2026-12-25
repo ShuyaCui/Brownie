@@ -6,8 +6,6 @@ struct PopoverContentView: View {
     let store: SessionStore
     let onOpenQuickNote: (String?) -> Void
 
-    @State private var editingTitleSessionId: String? = nil
-    @State private var draftTitle: String = ""
     @FocusState private var isRenameFieldFocused: Bool
 
     private static let popoverWidth: CGFloat = 328
@@ -114,7 +112,7 @@ struct PopoverContentView: View {
                 .accessibilityLabel("快速便签")
 
                 Button {
-                    editingTitleSessionId = nil
+                    cancelRename()
                     store.showingSettings.toggle()
                 } label: {
                     Text("⚙")
@@ -259,7 +257,7 @@ struct PopoverContentView: View {
     private func sessionRow(for session: SessionRecord) -> some View {
         let openNotesCount = store.openNotes(for: session.id).count
         let isExpanded = store.expandedId == session.id && session.status != .freeing
-        let isEditingTitle = editingTitleSessionId == session.id
+        let isEditingTitle = store.editingTitleSessionId == session.id
         let bubble = store.pokeBubbles[session.id]
 
         return VStack(alignment: .leading, spacing: 6) {
@@ -285,6 +283,7 @@ struct PopoverContentView: View {
                     source: session.source,
                     status: session.status,
                     isSquished: store.squishedIds.contains(session.id),
+                    freeingStartedAt: store.freeingStartedAt[session.id],
                     onPoke: {
                         store.poke(session.id)
                     }
@@ -292,7 +291,13 @@ struct PopoverContentView: View {
 
                 VStack(alignment: .leading, spacing: 3) {
                     if isEditingTitle {
-                        TextField("任务标题", text: $draftTitle)
+                        TextField(
+                            "任务标题",
+                            text: Binding(
+                                get: { store.draftTitle },
+                                set: { store.draftTitle = $0 }
+                            )
+                        )
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 13, weight: .medium))
                             .focused($isRenameFieldFocused)
@@ -324,7 +329,7 @@ struct PopoverContentView: View {
                 }
                 .onTapGesture {
                     guard session.status != .freeing, !isEditingTitle else { return }
-                    if editingTitleSessionId != nil {
+                    if store.editingTitleSessionId != nil {
                         cancelRename()
                     }
                     store.toggleExpand(session.id)
@@ -762,23 +767,23 @@ struct PopoverContentView: View {
     // MARK: - Inline Rename Helpers
 
     private func startRename(_ session: SessionRecord) {
-        draftTitle = session.title
-        editingTitleSessionId = session.id
+        store.draftTitle = session.title
+        store.editingTitleSessionId = session.id
         DispatchQueue.main.async {
             isRenameFieldFocused = true
         }
     }
 
     private func commitRename(for sessionId: String) {
-        store.renameSession(sessionId, title: draftTitle)
-        editingTitleSessionId = nil
-        draftTitle = ""
+        store.renameSession(sessionId, title: store.draftTitle)
+        store.editingTitleSessionId = nil
+        store.draftTitle = ""
         isRenameFieldFocused = false
     }
 
     private func cancelRename() {
-        editingTitleSessionId = nil
-        draftTitle = ""
+        store.editingTitleSessionId = nil
+        store.draftTitle = ""
         isRenameFieldFocused = false
     }
 }

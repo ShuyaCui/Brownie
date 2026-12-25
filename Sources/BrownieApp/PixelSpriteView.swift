@@ -1,6 +1,7 @@
 import AppKit
 import BrownieCore
 import CoreGraphics
+import Foundation
 import SwiftUI
 
 enum PixelBrownieRenderer {
@@ -940,22 +941,20 @@ struct BrownieAvatarView: View {
     let source: AgentSource
     let status: AgentStatus
     let isSquished: Bool
+    let freeingStartedAt: Date?
     let onPoke: () -> Void
-
-    @State private var sockLift: CGFloat = 0
-    @State private var sockOpacity: Double = 0
-    @State private var sockScale: CGFloat = 0.65
-    @State private var dotPulse: Bool = false
 
     init(
         source: AgentSource,
         status: AgentStatus,
         isSquished: Bool,
+        freeingStartedAt: Date? = nil,
         onPoke: @escaping () -> Void
     ) {
         self.source = source
         self.status = status
         self.isSquished = isSquished
+        self.freeingStartedAt = freeingStartedAt
         self.onPoke = onPoke
     }
 
@@ -992,52 +991,12 @@ struct BrownieAvatarView: View {
                     .allowsHitTesting(false)
 
                 if status == .freeing {
-                    Image(nsImage: PixelBrownieRenderer.makeSockImage())
-                        .resizable()
-                        .interpolation(.none)
-                        .antialiased(false)
-                        .frame(width: 22, height: 22)
-                        .scaleEffect(sockScale)
-                        .rotationEffect(.degrees(Double(sockLift) * -0.45))
-                        .opacity(sockOpacity)
-                        .offset(x: -11, y: 6 + sockLift)
-                        .allowsHitTesting(false)
+                    FreeingSockOverlay(startDate: freeingStartedAt ?? Date())
                 }
             }
             .frame(width: 44, height: 44)
         }
         .buttonStyle(.plain)
-        .onAppear {
-            if status == .freeing {
-                triggerSockAnimation()
-            }
-            if status == .running {
-                dotPulse = true
-            }
-        }
-        .onChange(of: status) { _, newStatus in
-            if newStatus == .freeing {
-                triggerSockAnimation()
-            } else {
-                sockLift = 0
-                sockOpacity = 0
-                sockScale = 0.65
-            }
-            dotPulse = (newStatus == .running)
-        }
-    }
-
-    private func triggerSockAnimation() {
-        sockLift = 4
-        sockOpacity = 1.0
-        sockScale = 0.72
-        DispatchQueue.main.async {
-            withAnimation(.easeOut(duration: 1.05)) {
-                sockLift = -30
-                sockScale = 1.12
-                sockOpacity = 0.0
-            }
-        }
     }
 
     private var containerBackground: Color {
@@ -1097,20 +1056,20 @@ struct BrownieAvatarView: View {
 
         case .running:
             let accent = source == .codex ? Color.green : Color.cyan
-            Circle()
-                .fill(accent)
-                .frame(width: 10, height: 10)
-                .overlay(
-                    Circle()
-                        .stroke(Color(nsColor: .windowBackgroundColor), lineWidth: 1.5)
-                )
-                .scaleEffect(dotPulse ? 1.18 : 0.85)
-                .opacity(dotPulse ? 1.0 : 0.65)
-                .animation(
-                    .easeInOut(duration: 0.9).repeatForever(autoreverses: true),
-                    value: dotPulse
-                )
-                .offset(x: -1, y: 1)
+            TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: false)) { context in
+                let angle = context.date.timeIntervalSinceReferenceDate * (.pi / 0.9)
+                let phase = 0.5 - 0.5 * Foundation.cos(angle)
+                Circle()
+                    .fill(accent)
+                    .frame(width: 10, height: 10)
+                    .overlay(
+                        Circle()
+                            .stroke(Color(nsColor: .windowBackgroundColor), lineWidth: 1.5)
+                    )
+                    .scaleEffect(0.85 + 0.33 * phase)
+                    .opacity(0.65 + 0.35 * phase)
+                    .offset(x: -1, y: 1)
+            }
 
         case .done:
             Circle()
@@ -1142,6 +1101,33 @@ struct BrownieAvatarView: View {
 
         case .freeing, .ended:
             EmptyView()
+        }
+    }
+}
+
+private struct FreeingSockOverlay: View {
+    let startDate: Date
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: false)) { context in
+            let elapsed = max(0.0, context.date.timeIntervalSince(startDate))
+            let progress = min(1.0, elapsed / 0.95)
+            let remaining = 1.0 - progress
+            let eased = 1.0 - (remaining * remaining * remaining)
+            let sockLift = CGFloat(4.0 - 34.0 * eased)
+            let sockScale = CGFloat(0.72 + 0.40 * eased)
+            let sockOpacity = max(0.0, 1.0 - eased)
+
+            Image(nsImage: PixelBrownieRenderer.makeSockImage())
+                .resizable()
+                .interpolation(.none)
+                .antialiased(false)
+                .frame(width: 22, height: 22)
+                .scaleEffect(sockScale)
+                .rotationEffect(.degrees(Double(sockLift) * -0.45))
+                .opacity(sockOpacity)
+                .offset(x: -11, y: 6 + sockLift)
+                .allowsHitTesting(false)
         }
     }
 }
