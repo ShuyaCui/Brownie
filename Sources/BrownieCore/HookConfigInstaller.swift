@@ -147,14 +147,16 @@ public enum HookConfigInstaller {
             let existing = (hooks[event] as? [Any]) ?? []
             var filtered = stripBrownieEntries(from: existing)
             let timeoutSeconds = (event == "SessionEnd") ? codexSessionEndTimeoutSeconds : defaultTimeoutSeconds
+            var handler: [String: Any] = [
+                "type": "command",
+                "command": "\(quoted) --source codex --event \(event)",
+                "timeout": timeoutSeconds
+            ]
+            if event != "SessionEnd" {
+                handler["statusMessage"] = "Brownie 状态同步"
+            }
             let entry: [String: Any] = [
-                "hooks": [
-                    [
-                        "type": "command",
-                        "command": "\(quoted) --source codex --event \(event)",
-                        "timeout": timeoutSeconds
-                    ]
-                ]
+                "hooks": [handler]
             ]
             filtered.append(entry)
             hooks[event] = filtered

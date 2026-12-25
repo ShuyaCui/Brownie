@@ -115,10 +115,103 @@ struct SettingsView: View {
 
                     Spacer()
 
+                    HStack(spacing: 6) {
+                        Button {
+                            store.openCodexTrustInTerminal()
+                        } label: {
+                            Text("终端信任")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(Color.primary.opacity(0.08))
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .help("复制查看与审批命令并切到终端")
+
+                        Button {
+                            store.openCodexConfigFile()
+                        } label: {
+                            Text("打开配置")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(Color.primary.opacity(0.08))
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .help("在 Finder 中定位 hooks.json")
+                    }
+                }
+
+                if store.isCodexHookInstalled && !store.settings.codexHasReceivedEvent {
+                    Text("在 Codex 中显示为「Brownie 状态同步」或「Hook 1」· 改完需重启 Codex，或点「终端信任」审批 /hooks")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            Divider()
+                .opacity(0.6)
+
+            // Cloud Antigravity Bridge
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .center, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("云端 Antigravity 桥接")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.primary)
+
+                        HStack(spacing: 0) {
+                            Text("127.0.0.1:\(store.remoteBridgePort)")
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+
+                            if store.isRemoteExtensionConnected {
+                                Text(" · 插件已连")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(Color.green)
+                            } else if store.isRemoteBridgeListening {
+                                Text(" · 监听中")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                Text(" · 已暂停")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    }
+
+                    Spacer()
+
+                    Toggle(
+                        "云端 Antigravity 桥接",
+                        isOn: Binding(
+                            get: { store.settings.remoteBridgeEnabled },
+                            set: { store.setRemoteBridgeEnabled($0) }
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                }
+
+                HStack(spacing: 8) {
                     Button {
-                        store.openCodexConfigFile()
+                        store.copyRemoteBridgeToken()
                     } label: {
-                        Text("打开配置")
+                        Text("复制 Token")
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(.primary)
                             .padding(.horizontal, 8)
@@ -129,14 +222,23 @@ struct SettingsView: View {
                             )
                     }
                     .buttonStyle(.plain)
-                    .help("在 Finder 中定位 hooks.json")
-                }
+                    .help("复制桥接 Token 以粘贴到浏览器插件")
 
-                if store.isCodexHookInstalled && !store.settings.codexHasReceivedEvent {
-                    Text("在 Codex 中显示为「Hook 1 / 钩子 1」· 改完需重启 Codex，或在终端运行 codex 审批 /hooks")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    Button {
+                        store.openChromeExtensionFolder()
+                    } label: {
+                        Text("打开插件目录")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(Color.primary.opacity(0.08))
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help("在 Finder 中定位浏览器扩展目录")
                 }
             }
 

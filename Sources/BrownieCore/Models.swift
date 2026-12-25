@@ -49,6 +49,7 @@ public struct HookEvent: Codable, Sendable, Equatable {
     public let shouldUpdateTitle: Bool
     public let clientApp: String?
     public let deepLinkURL: String?
+    public let isRemote: Bool
 
     public init(
         source: AgentSource,
@@ -62,7 +63,8 @@ public struct HookEvent: Codable, Sendable, Equatable {
         timestamp: Date = Date(),
         shouldUpdateTitle: Bool = false,
         clientApp: String? = nil,
-        deepLinkURL: String? = nil
+        deepLinkURL: String? = nil,
+        isRemote: Bool = false
     ) {
         self.source = source
         self.eventName = eventName
@@ -76,6 +78,40 @@ public struct HookEvent: Codable, Sendable, Equatable {
         self.shouldUpdateTitle = shouldUpdateTitle
         self.clientApp = clientApp
         self.deepLinkURL = deepLinkURL
+        self.isRemote = isRemote
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case source
+        case eventName
+        case sessionId
+        case cwd
+        case promptText
+        case pendingCommand
+        case summary
+        case status
+        case timestamp
+        case shouldUpdateTitle
+        case clientApp
+        case deepLinkURL
+        case isRemote
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.source = try container.decode(AgentSource.self, forKey: .source)
+        self.eventName = try container.decode(String.self, forKey: .eventName)
+        self.sessionId = try container.decode(String.self, forKey: .sessionId)
+        self.cwd = try container.decodeIfPresent(String.self, forKey: .cwd)
+        self.promptText = try container.decodeIfPresent(String.self, forKey: .promptText)
+        self.pendingCommand = try container.decodeIfPresent(String.self, forKey: .pendingCommand)
+        self.summary = try container.decodeIfPresent(String.self, forKey: .summary)
+        self.status = try container.decode(AgentStatus.self, forKey: .status)
+        self.timestamp = try container.decode(Date.self, forKey: .timestamp)
+        self.shouldUpdateTitle = try container.decode(Bool.self, forKey: .shouldUpdateTitle)
+        self.clientApp = try container.decodeIfPresent(String.self, forKey: .clientApp)
+        self.deepLinkURL = try container.decodeIfPresent(String.self, forKey: .deepLinkURL)
+        self.isRemote = try container.decodeIfPresent(Bool.self, forKey: .isRemote) ?? false
     }
 }
 
@@ -96,6 +132,7 @@ public struct SessionRecord: Codable, Sendable, Equatable, Identifiable {
     public var totalDeleted: Int
     public var isArchived: Bool
     public var deepLinkURL: String?
+    public var isRemote: Bool
 
     public init(
         id: String,
@@ -113,7 +150,8 @@ public struct SessionRecord: Codable, Sendable, Equatable, Identifiable {
         totalAdded: Int = 0,
         totalDeleted: Int = 0,
         isArchived: Bool = false,
-        deepLinkURL: String? = nil
+        deepLinkURL: String? = nil,
+        isRemote: Bool = false
     ) {
         self.id = id
         self.source = source
@@ -131,6 +169,48 @@ public struct SessionRecord: Codable, Sendable, Equatable, Identifiable {
         self.totalDeleted = totalDeleted
         self.isArchived = isArchived
         self.deepLinkURL = deepLinkURL
+        self.isRemote = isRemote
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case source
+        case title
+        case isTitleCustom
+        case cwd
+        case targetApp
+        case status
+        case startedAt
+        case lastEventAt
+        case endedAt
+        case pendingCommand
+        case diffFiles
+        case totalAdded
+        case totalDeleted
+        case isArchived
+        case deepLinkURL
+        case isRemote
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.source = try container.decode(AgentSource.self, forKey: .source)
+        self.title = try container.decode(String.self, forKey: .title)
+        self.isTitleCustom = try container.decode(Bool.self, forKey: .isTitleCustom)
+        self.cwd = try container.decodeIfPresent(String.self, forKey: .cwd)
+        self.targetApp = try container.decodeIfPresent(String.self, forKey: .targetApp)
+        self.status = try container.decode(AgentStatus.self, forKey: .status)
+        self.startedAt = try container.decode(Date.self, forKey: .startedAt)
+        self.lastEventAt = try container.decode(Date.self, forKey: .lastEventAt)
+        self.endedAt = try container.decodeIfPresent(Date.self, forKey: .endedAt)
+        self.pendingCommand = try container.decodeIfPresent(String.self, forKey: .pendingCommand)
+        self.diffFiles = try container.decode([DiffFileStat].self, forKey: .diffFiles)
+        self.totalAdded = try container.decode(Int.self, forKey: .totalAdded)
+        self.totalDeleted = try container.decode(Int.self, forKey: .totalDeleted)
+        self.isArchived = try container.decode(Bool.self, forKey: .isArchived)
+        self.deepLinkURL = try container.decodeIfPresent(String.self, forKey: .deepLinkURL)
+        self.isRemote = try container.decodeIfPresent(Bool.self, forKey: .isRemote) ?? false
     }
 }
 
@@ -175,6 +255,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var isMiniCollapsed: Bool
     public var floatingWindowX: Double?
     public var floatingWindowY: Double?
+    public var remoteBridgeEnabled: Bool
+    public var remoteBridgePort: Int
 
     public init(
         codexEnabled: Bool = true,
@@ -189,7 +271,9 @@ public struct AppSettings: Codable, Sendable, Equatable {
         isFloatingPinned: Bool = true,
         isMiniCollapsed: Bool = false,
         floatingWindowX: Double? = nil,
-        floatingWindowY: Double? = nil
+        floatingWindowY: Double? = nil,
+        remoteBridgeEnabled: Bool = true,
+        remoteBridgePort: Int = 47821
     ) {
         self.codexEnabled = codexEnabled
         self.antigravityEnabled = antigravityEnabled
@@ -204,6 +288,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
         self.isMiniCollapsed = isMiniCollapsed
         self.floatingWindowX = floatingWindowX
         self.floatingWindowY = floatingWindowY
+        self.remoteBridgeEnabled = remoteBridgeEnabled
+        self.remoteBridgePort = remoteBridgePort
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -220,6 +306,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
         case isMiniCollapsed
         case floatingWindowX
         case floatingWindowY
+        case remoteBridgeEnabled
+        case remoteBridgePort
     }
 
     public init(from decoder: Decoder) throws {
@@ -237,6 +325,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
         self.isMiniCollapsed = try container.decodeIfPresent(Bool.self, forKey: .isMiniCollapsed) ?? false
         self.floatingWindowX = try container.decodeIfPresent(Double.self, forKey: .floatingWindowX)
         self.floatingWindowY = try container.decodeIfPresent(Double.self, forKey: .floatingWindowY)
+        self.remoteBridgeEnabled = try container.decodeIfPresent(Bool.self, forKey: .remoteBridgeEnabled) ?? true
+        self.remoteBridgePort = try container.decodeIfPresent(Int.self, forKey: .remoteBridgePort) ?? 47821
     }
 }
 

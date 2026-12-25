@@ -23,7 +23,15 @@ enum WindowFocuser {
         "cursor": ["com.todesktop.230313mzl4w4u92", "Cursor"],
         "vscode": ["com.microsoft.VSCode", "Visual Studio Code"],
         "code": ["com.microsoft.VSCode", "Visual Studio Code"],
-        "visual studio code": ["com.microsoft.VSCode", "Visual Studio Code"]
+        "visual studio code": ["com.microsoft.VSCode", "Visual Studio Code"],
+        "google chrome": ["com.google.Chrome", "Google Chrome"],
+        "chrome": ["com.google.Chrome", "Google Chrome"],
+        "arc": ["company.thebrowser.Browser", "Arc"],
+        "microsoft edge": ["com.microsoft.edgemac", "Microsoft Edge"],
+        "edge": ["com.microsoft.edgemac", "Microsoft Edge"],
+        "brave": ["com.brave.Browser", "Brave Browser"],
+        "brave browser": ["com.brave.Browser", "Brave Browser"],
+        "safari": ["com.apple.Safari", "Safari"]
     ]
 
     enum FocusOutcome: Equatable {

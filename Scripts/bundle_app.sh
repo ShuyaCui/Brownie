@@ -49,6 +49,16 @@ chmod +x "$CONTENTS_DIR/MacOS/Brownie"
 cp "$HOOK_BIN" "$CONTENTS_DIR/Helpers/brownie-hook"
 chmod +x "$CONTENTS_DIR/Helpers/brownie-hook"
 
+CHROME_EXT_SRC="$ROOT_DIR/Extensions/brownie-antigravity-bridge"
+CHROME_EXT_DEST="$CONTENTS_DIR/Resources/ChromeExtension"
+CHROME_EXT_COPIED=0
+if [[ -d "$CHROME_EXT_SRC" ]]; then
+    echo "==> Bundling Chrome companion extension..."
+    rm -rf "$CHROME_EXT_DEST"
+    cp -R "$CHROME_EXT_SRC" "$CHROME_EXT_DEST"
+    CHROME_EXT_COPIED=1
+fi
+
 ICON_PATH="$CONTENTS_DIR/Resources/AppIcon.icns"
 ICON_SCRIPT="$SCRIPT_DIR/generate_app_icon.py"
 ICON_TMP_DIR="$(mktemp -d)"
@@ -116,6 +126,9 @@ echo "Done! Assembled: build/Brownie.app"
 echo "  Main binary : build/Brownie.app/Contents/MacOS/Brownie"
 echo "  Hook helper : build/Brownie.app/Contents/Helpers/brownie-hook"
 echo "  App icon    : build/Brownie.app/Contents/Resources/AppIcon.icns"
+if [[ "$CHROME_EXT_COPIED" -eq 1 ]]; then
+    echo "  Chrome ext  : build/Brownie.app/Contents/Resources/ChromeExtension"
+fi
 echo "  Info.plist  : build/Brownie.app/Contents/Info.plist"
 echo "  Code signing: $SIGN_STATUS"
 echo ""

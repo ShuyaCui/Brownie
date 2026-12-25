@@ -25,10 +25,17 @@ final class SessionStore {
 
     private(set) var isAntigravityHookInstalled: Bool = false
     private(set) var isCodexHookInstalled: Bool = false
+    private(set) var isRemoteBridgeListening: Bool = false
+    private(set) var isRemoteExtensionConnected: Bool = false
     private(set) var now: Date = Date()
+
+    var remoteBridgePort: Int { httpBridge.config.port }
+    var remoteBridgeToken: String { httpBridge.config.token }
 
     @ObservationIgnored
     private let socketServer: SocketServer
+    @ObservationIgnored
+    private let httpBridge: LocalHTTPBridge
     @ObservationIgnored
     private let audio: AudioManager
     @ObservationIgnored
@@ -83,10 +90,16 @@ final class SessionStore {
         notifications: NotificationManager? = nil,
         stateFileURL: URL? = nil
     ) {
+        let resolvedStateFileURL = stateFileURL ?? Self.defaultStateFileURL()
+        let loadedState = Self.readState(from: resolvedStateFileURL)
+        let preferredPort = loadedState?.settings.remoteBridgePort ?? AppSettings().remoteBridgePort
+        let bridgeConfig = BridgeConfig.loadOrCreate(preferredPort: preferredPort)
+
         self.socketServer = socketServer
+        self.httpBridge = LocalHTTPBridge(config: bridgeConfig)
         self.audio = audio ?? AudioManager()
         self.notifications = notifications ?? NotificationManager()
-        self.stateFileURL = stateFileURL ?? Self.defaultStateFileURL()
+        self.stateFileURL = resolvedStateFileURL
         self.freedCountDayKey = Self.currentDayKey()
 
         self.notifications.onOpenSession = { [weak self] sessionId, isReturn in
@@ -98,7 +111,19 @@ final class SessionStore {
             }
         }
 
-        loadState()
+        self.httpBridge.onStateChange = { [weak self] listening, _, extensionConnected in
+            guard let self else { return }
+            self.isRemoteBridgeListening = listening
+            self.isRemoteExtensionConnected = extensionConnected
+        }
+        self.httpBridge.onEvent = { [weak self] event in
+            self?.handle(event)
+        }
+        self.httpBridge.onSnapshot = { [weak self] events, clientApp in
+            self?.ingestRemoteSnapshot(events, clientApp: clientApp)
+        }
+
+        applyLoadedState(loadedState)
         refreshHookStatus()
     }
 
@@ -193,6 +218,10 @@ final class SessionStore {
             }
         }
 
+        if settings.remoteBridgeEnabled {
+            httpBridge.start()
+        }
+
         let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.onTick()
@@ -207,6 +236,7 @@ final class SessionStore {
         tickTimer?.invalidate()
         tickTimer = nil
         socketServer.stop()
+        httpBridge.stop()
         audio.stopBgm()
         persistStateSynchronously()
     }
@@ -215,6 +245,12 @@ final class SessionStore {
 
     func handle(_ event: HookEvent) {
         ingestEvent(event, ignoreEnabledToggle: false)
+    }
+
+    func ingestRemoteSnapshot(_ events: [HookEvent], clientApp: String?) {
+        for event in events {
+            ingestEvent(event, ignoreEnabledToggle: false)
+        }
     }
 
     private func ingestEvent(_ event: HookEvent, ignoreEnabledToggle: Bool) {
@@ -286,6 +322,7 @@ final class SessionStore {
             if let deepLinkURL = event.deepLinkURL, !deepLinkURL.isEmpty {
                 record.deepLinkURL = deepLinkURL
             }
+            record.isRemote = record.isRemote || event.isRemote
             record.lastEventAt = event.timestamp
 
             if event.shouldUpdateTitle && !record.isTitleCustom {
@@ -344,7 +381,8 @@ final class SessionStore {
                 totalAdded: 0,
                 totalDeleted: 0,
                 isArchived: false,
-                deepLinkURL: event.deepLinkURL
+                deepLinkURL: event.deepLinkURL,
+                isRemote: event.isRemote
             )
             sessions.append(newRecord)
             updatedRecord = newRecord
@@ -437,11 +475,26 @@ final class SessionStore {
             activeSessionIds: activeSelectableSessionIds()
         )
         activeFocusSessionId = sessionId
-        let outcome = WindowFocuser.focus(session: session)
-        if session.source == .antigravity, case .activatedApp = outcome {
+        let outcome = focusTarget(for: session)
+        if !session.isRemote && session.source == .antigravity, case .activatedApp = outcome {
             showToast("已切到 Antigravity（右键可复制标题 ⌘K 定位）")
         }
         persistState()
+    }
+
+    private func focusTarget(for session: SessionRecord) -> WindowFocuser.FocusOutcome {
+        if session.isRemote,
+           let url = session.deepLinkURL,
+           !url.isEmpty,
+           httpBridge.isExtensionRecentlyActive() {
+            httpBridge.enqueueFocus(url: url)
+            return WindowFocuser.focus(
+                targetApp: session.targetApp ?? "Google Chrome",
+                source: session.source,
+                cwd: nil
+            )
+        }
+        return WindowFocuser.focus(session: session)
     }
 
     func copySessionTitle(_ sessionId: String) {
@@ -480,7 +533,7 @@ final class SessionStore {
                let session = sessions.first(where: { $0.id == candidateId && !$0.isArchived }) {
                 activeFocusSessionId = session.id
                 audio.playSfx(.poke)
-                WindowFocuser.focus(session: session)
+                _ = focusTarget(for: session)
                 persistState()
                 return
             }
@@ -810,6 +863,62 @@ final class SessionStore {
         }
     }
 
+    func openCodexTrustInTerminal() {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString("cat ~/.codex/hooks.json && codex", forType: .string)
+        audio.playSfx(.tack)
+        WindowFocuser.focus(targetApp: "Terminal", source: .codex, cwd: nil)
+        showToast("已复制命令 · 在终端 ⌘V 回车即可查看并审批 /hooks")
+    }
+
+    func setRemoteBridgeEnabled(_ enabled: Bool) {
+        settings.remoteBridgeEnabled = enabled
+        if enabled {
+            httpBridge.start()
+            showToast("已开启云端桥接 · 127.0.0.1:\(httpBridge.config.port)")
+        } else {
+            httpBridge.stop()
+            isRemoteBridgeListening = false
+            isRemoteExtensionConnected = false
+            showToast("已暂停云端桥接")
+        }
+        persistState()
+    }
+
+    func copyRemoteBridgeToken() {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(httpBridge.config.token, forType: .string)
+        audio.playSfx(.tack)
+        showToast("已复制桥接 Token · 粘贴到浏览器插件即可同步云端对话")
+    }
+
+    func openChromeExtensionFolder() {
+        let fm = FileManager.default
+        var candidates: [URL] = []
+        if let resourceURL = Bundle.main.resourceURL {
+            candidates.append(resourceURL.appendingPathComponent("ChromeExtension", isDirectory: true))
+        }
+        candidates.append(
+            URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true)
+                .appendingPathComponent("Extensions/brownie-antigravity-bridge", isDirectory: true)
+        )
+        candidates.append(
+            fm.homeDirectoryForCurrentUser
+                .appendingPathComponent("Projects/Brownie/Extensions/brownie-antigravity-bridge", isDirectory: true)
+        )
+
+        if let folderURL = candidates.first(where: {
+            var isDir: ObjCBool = false
+            return fm.fileExists(atPath: $0.path, isDirectory: &isDir) && isDir.boolValue
+        }) {
+            NSWorkspace.shared.activateFileViewerSelecting([folderURL])
+        } else {
+            showToast("未找到浏览器扩展目录")
+        }
+    }
+
     func sendTestEvent() {
         testEventCounter &+= 1
         let demoId = "demo-brownie-test"
@@ -917,6 +1026,10 @@ final class SessionStore {
 
     private func onTick() {
         now = Date()
+        let active = httpBridge.isExtensionRecentlyActive()
+        if active != isRemoteExtensionConnected {
+            isRemoteExtensionConnected = active
+        }
         if ensureTodayDayKey() {
             persistState()
         }
@@ -974,15 +1087,17 @@ final class SessionStore {
         )
     }
 
-    private func loadState() {
-        guard let data = try? Data(contentsOf: stateFileURL) else {
-            return
+    private static func readState(from url: URL) -> PersistedState? {
+        guard let data = try? Data(contentsOf: url) else {
+            return nil
         }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        guard let loaded = try? decoder.decode(PersistedState.self, from: data) else {
-            return
-        }
+        return try? decoder.decode(PersistedState.self, from: data)
+    }
+
+    private func applyLoadedState(_ loaded: PersistedState?) {
+        guard let loaded else { return }
 
         sessions = loaded.sessions
         notes = loaded.notes

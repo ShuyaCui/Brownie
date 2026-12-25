@@ -360,9 +360,16 @@ final class BrownieCoreTests: XCTestCase {
         XCTAssertEqual(stopEntries?.count, 2)
         let brownieStopHook = stopEntries?.last?["hooks"] as? [[String: Any]]
         XCTAssertEqual(brownieStopHook?.first?["timeout"] as? Int, 5)
+        XCTAssertEqual(brownieStopHook?.first?["statusMessage"] as? String, "Brownie 状态同步")
+        for event in ["UserPromptSubmit", "PermissionRequest", "PostToolUse"] {
+            let entries = installedHooks?[event] as? [[String: Any]]
+            let hook = entries?.last?["hooks"] as? [[String: Any]]
+            XCTAssertEqual(hook?.first?["statusMessage"] as? String, "Brownie 状态同步")
+        }
         let sessionEndEntries = installedHooks?["SessionEnd"] as? [[String: Any]]
         let brownieSessionEndHook = sessionEndEntries?.last?["hooks"] as? [[String: Any]]
         XCTAssertEqual(brownieSessionEndHook?.first?["timeout"] as? Int, 3)
+        XCTAssertNil(brownieSessionEndHook?.first?["statusMessage"])
         XCTAssertEqual(installedRoot["otherKey"] as? Bool, true)
         XCTAssertNotNil(installedHooks?["CustomEvent"])
 
@@ -680,6 +687,228 @@ final class BrownieCoreTests: XCTestCase {
         """.utf8)
         let decodedSession = try decoder.decode(SessionRecord.self, from: legacySessionJSON)
         XCTAssertNil(decodedSession.deepLinkURL)
+    }
+
+    // MARK: - BridgeProtocol
+
+    func testBridgeProtocolAuthParsingAndPayloads() throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // BridgeConfig.loadOrCreate creates 32-char lowercase hex token with 0700 dir / 0600 file and reloads identically.
+        let bridgeDir = dir.appendingPathComponent(".brownie")
+        let configURL = bridgeDir.appendingPathComponent("bridge.json")
+        let created = BridgeConfig.loadOrCreate(at: configURL, preferredPort: 47821)
+        XCTAssertEqual(created.port, 47821)
+        XCTAssertEqual(created.token.count, 32)
+        XCTAssertTrue(created.token.utf8.allSatisfy { ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) })
+
+        let dirAttrs = try FileManager.default.attributesOfItem(atPath: bridgeDir.path)
+        XCTAssertEqual(dirAttrs[.posixPermissions] as? Int, 0o700)
+        let fileAttrs = try FileManager.default.attributesOfItem(atPath: configURL.path)
+        XCTAssertEqual(fileAttrs[.posixPermissions] as? Int, 0o600)
+
+        let reloaded = BridgeConfig.loadOrCreate(at: configURL, preferredPort: 50000)
+        XCTAssertEqual(reloaded, created)
+
+        // BridgeHTTPRequest.isCompleteHTTPRequest & parse
+        let body = Data("{\"status\":\"running\"}".utf8)
+        let partialHeaders = Data("POST /v1/event HTTP/1.1\r\nHost: 127.0.0.1".utf8)
+        XCTAssertFalse(BridgeHTTPRequest.isCompleteHTTPRequest(partialHeaders))
+        XCTAssertNil(BridgeHTTPRequest.parse(partialHeaders))
+
+        let partialBody = Data("POST /v1/event HTTP/1.1\r\nContent-Length: \(body.count)\r\n\r\n{\"status\":".utf8)
+        XCTAssertFalse(BridgeHTTPRequest.isCompleteHTTPRequest(partialBody))
+        XCTAssertNil(BridgeHTTPRequest.parse(partialBody))
+
+        var fullPost = Data("POST /v1/event?from=ext HTTP/1.1\r\nHost: 127.0.0.1:47821\r\nX-Brownie-Token: \(created.token)\r\nContent-Length: \(body.count)\r\n\r\n".utf8)
+        fullPost.append(body)
+        XCTAssertTrue(BridgeHTTPRequest.isCompleteHTTPRequest(fullPost))
+        let parsedPost = try XCTUnwrap(BridgeHTTPRequest.parse(fullPost))
+        XCTAssertEqual(parsedPost.method, "POST")
+        XCTAssertEqual(parsedPost.path, "/v1/event")
+        XCTAssertEqual(parsedPost.headers["x-brownie-token"], created.token)
+        XCTAssertEqual(parsedPost.body, body)
+
+        let healthReqRaw = Data("GET /v1/health?ping=1 HTTP/1.1\r\nHost: localhost\r\nOrigin: https://antigravity.google.com\r\n\r\n".utf8)
+        XCTAssertTrue(BridgeHTTPRequest.isCompleteHTTPRequest(healthReqRaw))
+        let healthReq = try XCTUnwrap(BridgeHTTPRequest.parse(healthReqRaw))
+        XCTAssertEqual(healthReq.method, "GET")
+        XCTAssertEqual(healthReq.path, "/v1/health")
+        XCTAssertTrue(healthReq.body.isEmpty)
+
+        let oversizedRaw = Data("POST /v1/event HTTP/1.1\r\nContent-Length: \(BridgeHTTPRequest.maxBodyBytes + 1)\r\n\r\n{}".utf8)
+        XCTAssertTrue(BridgeHTTPRequest.isCompleteHTTPRequest(oversizedRaw))
+        XCTAssertNil(BridgeHTTPRequest.parse(oversizedRaw))
+
+        // BridgeProtocol.isAuthorized
+        XCTAssertTrue(BridgeProtocol.isAuthorized(request: parsedPost, expectedToken: created.token))
+        let bearerReq = BridgeHTTPRequest(
+            method: "POST",
+            path: "/v1/event",
+            headers: ["authorization": "Bearer \(created.token)"],
+            body: Data()
+        )
+        XCTAssertTrue(BridgeProtocol.isAuthorized(request: bearerReq, expectedToken: created.token))
+        let wrongReq = BridgeHTTPRequest(
+            method: "POST",
+            path: "/v1/event",
+            headers: ["x-brownie-token": "wrong-token"],
+            body: Data()
+        )
+        XCTAssertFalse(BridgeProtocol.isAuthorized(request: wrongReq, expectedToken: created.token))
+        XCTAssertFalse(BridgeProtocol.isAuthorized(request: healthReq, expectedToken: created.token))
+        XCTAssertFalse(BridgeProtocol.isAuthorized(request: parsedPost, expectedToken: ""))
+
+        // BridgeProtocol.corsOrigin
+        let extReq = BridgeHTTPRequest(method: "OPTIONS", path: "/v1/event", headers: ["origin": "chrome-extension://abc"], body: Data())
+        XCTAssertEqual(BridgeProtocol.corsOrigin(for: extReq), "chrome-extension://abc")
+        XCTAssertEqual(BridgeProtocol.corsOrigin(for: healthReq), "https://antigravity.google.com")
+        let localReq = BridgeHTTPRequest(method: "GET", path: "/v1/health", headers: ["origin": "http://127.0.0.1:47821"], body: Data())
+        XCTAssertEqual(BridgeProtocol.corsOrigin(for: localReq), "http://127.0.0.1:47821")
+        let localhostReq = BridgeHTTPRequest(method: "GET", path: "/v1/health", headers: ["origin": "http://localhost:3000"], body: Data())
+        XCTAssertEqual(BridgeProtocol.corsOrigin(for: localhostReq), "http://localhost:3000")
+
+        let evilReq = BridgeHTTPRequest(method: "POST", path: "/v1/event", headers: ["origin": "https://evil.example.com"], body: Data())
+        XCTAssertNil(BridgeProtocol.corsOrigin(for: evilReq))
+        let suffixAttackReq = BridgeHTTPRequest(method: "POST", path: "/v1/event", headers: ["origin": "https://antigravity.google.com.evil.com"], body: Data())
+        XCTAssertNil(BridgeProtocol.corsOrigin(for: suffixAttackReq))
+        let loopbackAttackReq = BridgeHTTPRequest(method: "POST", path: "/v1/event", headers: ["origin": "http://127.0.0.1.evil.com"], body: Data())
+        XCTAssertNil(BridgeProtocol.corsOrigin(for: loopbackAttackReq))
+
+        // BridgeProtocol.makeHTTPResponse
+        let corsResp = BridgeProtocol.makeHTTPResponse(
+            statusCode: 200,
+            statusText: "OK",
+            jsonObject: ["ok": true],
+            corsOrigin: "chrome-extension://abc"
+        )
+        let corsRespText = try XCTUnwrap(String(data: corsResp, encoding: .utf8))
+        XCTAssertTrue(corsRespText.hasPrefix("HTTP/1.1 200 OK\r\n"))
+        XCTAssertTrue(corsRespText.contains("Content-Type: application/json; charset=utf-8\r\n"))
+        XCTAssertTrue(corsRespText.contains("Connection: close\r\n"))
+        XCTAssertTrue(corsRespText.contains("Access-Control-Allow-Origin: chrome-extension://abc\r\n"))
+        XCTAssertTrue(corsRespText.contains("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"))
+        XCTAssertTrue(corsRespText.contains("Access-Control-Allow-Headers: Content-Type, X-Brownie-Token, Authorization\r\n"))
+        XCTAssertTrue(corsRespText.contains("Vary: Origin\r\n"))
+        XCTAssertTrue(corsRespText.hasSuffix("\r\n\r\n{\"ok\":true}"))
+
+        let noCorsResp = BridgeProtocol.makeHTTPResponse(statusCode: 401, statusText: "Unauthorized", jsonObject: nil, corsOrigin: nil)
+        let noCorsText = try XCTUnwrap(String(data: noCorsResp, encoding: .utf8))
+        XCTAssertFalse(noCorsText.contains("Access-Control-Allow-Origin"))
+        XCTAssertTrue(noCorsText.contains("Content-Length: 0\r\n"))
+
+        // BridgeEventPayload & BridgeSnapshotPayload -> [HookEvent]
+        let now = Date(timeIntervalSince1970: 1_700_000_200)
+        let singlePayload = BridgeEventPayload(
+            source: "codex",
+            sessionId: "remote-cx-1",
+            title: "  Remote Fix  ",
+            status: "WAITING",
+            pendingCommand: "swift test",
+            summary: "Approval needed",
+            cwd: "/remote/repo",
+            deepLinkURL: "https://antigravity.google.com/r/abc?p=c%2Fremote-cx-1"
+        )
+        let singleEvent = try XCTUnwrap(singlePayload.toHookEvent(defaultSource: .antigravity, defaultClientApp: "Chrome", now: now))
+        XCTAssertEqual(singleEvent.source, .codex)
+        XCTAssertEqual(singleEvent.eventName, "Bridge.waiting")
+        XCTAssertEqual(singleEvent.sessionId, "remote-cx-1")
+        XCTAssertEqual(singleEvent.promptText, "Remote Fix")
+        XCTAssertTrue(singleEvent.shouldUpdateTitle)
+        XCTAssertEqual(singleEvent.status, .waiting)
+        XCTAssertEqual(singleEvent.pendingCommand, "swift test")
+        XCTAssertEqual(singleEvent.summary, "Approval needed")
+        XCTAssertEqual(singleEvent.cwd, "/remote/repo")
+        XCTAssertEqual(singleEvent.clientApp, "Chrome")
+        XCTAssertEqual(singleEvent.deepLinkURL, "https://antigravity.google.com/r/abc?p=c%2Fremote-cx-1")
+        XCTAssertTrue(singleEvent.isRemote)
+        XCTAssertEqual(singleEvent.timestamp, now)
+
+        let snapshot = BridgeSnapshotPayload(
+            source: "antigravity",
+            clientApp: "Chrome Extension",
+            sessions: [
+                BridgeEventPayload(
+                    sessionId: "ag-r1",
+                    title: "Deploy check",
+                    status: "Running",
+                    deepLinkURL: "https://antigravity.google.com/r/xyz"
+                ),
+                BridgeEventPayload(
+                    sessionId: "ag-r2",
+                    title: "   ",
+                    status: "done",
+                    isRemote: false
+                ),
+                BridgeEventPayload(
+                    sessionId: "ag-invalid",
+                    status: "unknown_status"
+                )
+            ]
+        )
+        let snapshotEvents = snapshot.toHookEvents(now: now)
+        XCTAssertEqual(snapshotEvents.count, 2)
+        XCTAssertEqual(snapshotEvents[0].source, .antigravity)
+        XCTAssertEqual(snapshotEvents[0].eventName, "Bridge.running")
+        XCTAssertEqual(snapshotEvents[0].clientApp, "Chrome Extension")
+        XCTAssertEqual(snapshotEvents[0].deepLinkURL, "https://antigravity.google.com/r/xyz")
+        XCTAssertTrue(snapshotEvents[0].isRemote)
+        XCTAssertTrue(snapshotEvents[0].shouldUpdateTitle)
+        XCTAssertEqual(snapshotEvents[1].status, .done)
+        XCTAssertFalse(snapshotEvents[1].isRemote)
+        XCTAssertFalse(snapshotEvents[1].shouldUpdateTitle)
+
+        // HookNormalizer extracts boolean isRemote / is_remote safely
+        let remoteHookData = Data("""
+        {"conversationId":"ag-remote","lastUserInput":"hi","is_remote":true}
+        """.utf8)
+        let remoteHookEvent = HookNormalizer.normalize(source: .antigravity, eventName: "PreInvocation", stdinData: remoteHookData, now: now)
+        XCTAssertEqual(remoteHookEvent?.isRemote, true)
+
+        let numericIsRemoteData = Data("""
+        {"session_id":"cx-num","last_assistant_message":"done","isRemote":1}
+        """.utf8)
+        let numericHookEvent = HookNormalizer.normalize(source: .codex, eventName: "Stop", stdinData: numericIsRemoteData, now: now)
+        XCTAssertEqual(numericHookEvent?.isRemote, false)
+
+        // Legacy HookEvent / SessionRecord / AppSettings JSON backward compatibility
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        let legacyEventJSON = Data("""
+        {
+          "source": "antigravity",
+          "eventName": "Stop",
+          "sessionId": "legacy-r1",
+          "status": "done",
+          "timestamp": 1700000000,
+          "shouldUpdateTitle": false
+        }
+        """.utf8)
+        let decodedEvent = try decoder.decode(HookEvent.self, from: legacyEventJSON)
+        XCTAssertFalse(decodedEvent.isRemote)
+
+        let legacySessionJSON = Data("""
+        {
+          "id": "legacy-rs1",
+          "source": "codex",
+          "title": "Legacy",
+          "isTitleCustom": false,
+          "status": "done",
+          "startedAt": 1700000000,
+          "lastEventAt": 1700000005,
+          "diffFiles": [],
+          "totalAdded": 0,
+          "totalDeleted": 0,
+          "isArchived": false
+        }
+        """.utf8)
+        let decodedSession = try decoder.decode(SessionRecord.self, from: legacySessionJSON)
+        XCTAssertFalse(decodedSession.isRemote)
+
+        let defaultSettings = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
+        XCTAssertTrue(defaultSettings.remoteBridgeEnabled)
+        XCTAssertEqual(defaultSettings.remoteBridgePort, 47821)
     }
 
     // MARK: - Test Helpers

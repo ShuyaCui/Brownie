@@ -7,7 +7,7 @@
 Brownie 灵感源自苏格兰民间传说中的家养小精灵（Brownie，公有领域 folklore，零 IP 风险），搭配温暖的田园像素风格：当多个 AI 编程 Agent 并行工作时，菜单栏上的像素小精灵会实时告诉你谁在干活、谁在等审批、谁已经完工。任务完成后，点击 **赏只袜子（🧦）** 即可将其放生归档，并累计今日放生数。
 
 - **平台 / Platform**: macOS 14.0+ (Sonoma), Swift 5.10+, native SwiftUI + AppKit（可在「应用程序」/ Spotlight 中可见，带像素专属图标，运行后保持轻量菜单栏 + 跨 App 悬浮窗）
-- **隐私 / Local-only**: 纯本地运行，通过 Unix Domain Socket (`~/.brownie/b.sock`) 通信，零云端依赖、零第三方 SwiftPM 依赖
+- **隐私 / Local-only**: 默认纯本地运行，通过 Unix Domain Socket (`~/.brownie/b.sock`) 通信；可选开启本机回环桥接 (`http://127.0.0.1:47821`) 对接云端 Antigravity 浏览器扩展与远端 Hook，零第三方 SwiftPM 依赖
 - **角色区分 / Distinct Sprites**（24×24 最近邻渲染，无模糊）：
   - **Codex**：绿色像素小精灵，戴 **黄色矿工安全帽**（带发光头灯）
   - **Antigravity**：紫/青色太空像素小精灵，戴 **圆形玻璃穹顶头盔**（带青色天线）
@@ -80,10 +80,24 @@ codesign --force --deep --sign - build/Brownie.app
 > **⚠️ 重要提醒：Codex `/hooks` Trust**
 >
 > Codex 默认会静默忽略新写入或修改过的 hooks，直到你在 Codex 中手动审核并信任它们：
-> - **CLI**：运行 `/hooks` 审核并 Trust Brownie 的条目
-> - **Desktop**：进入 `Settings > Hooks` 审核并 Trust
+> - **CLI**：运行 `codex` 后执行 `/hooks`，找到 **`Brownie 状态同步`**（或条目 **`Hook 1`**）并点击 **Trust** 信任按钮
+> - **Desktop**：进入 `Settings > Hooks`，审核对应条目（`Brownie 状态同步` / `Hook 1`）并点击 **Trust**
 >
 > 在收到第一条真实 Codex 事件前，Brownie 设置页会显示 **`待 /hooks Trust`**；收到后自动切换为 **`✓ 已就绪`**。
+
+### 云端 Antigravity 浏览器扩展与远端 Hook
+
+除了本机 Hook 之外，Brownie 还提供可选的本机回环桥接服务（默认 `http://127.0.0.1:47821`，需使用 `X-Brownie-Token` 鉴权）：
+
+1. **配套浏览器扩展（`Extensions/brownie-antigravity-bridge`）**
+   - 在 Chrome（`chrome://extensions`）/ Arc（`arc://extensions`）/ Edge（`edge://extensions`）开启「开发者模式」→ **加载已解压的扩展程序** → 选择 `Extensions/brownie-antigravity-bridge` 目录。
+   - 打开 Brownie 设置页复制 **Bridge Token**，粘贴到扩展弹窗并点击 **保存并测试**，显示 `✓ 已连接 Brownie` 即可。
+   - 详见 [Extensions/brownie-antigravity-bridge/README.md](Extensions/brownie-antigravity-bridge/README.md)。
+
+2. **远端 / 云端 VM Hook 转发脚本（`Scripts/brownie-remote-hook.sh`）**
+   - 在远端开发环境或经 SSH 端口转发打通本机回环桥接后，配置以下环境变量即可把 Hook 状态推送至 Brownie：
+     - `BROWNIE_BRIDGE_URL`：本机或转发后的桥接地址（例如 `http://127.0.0.1:47821`）
+     - `BROWNIE_BRIDGE_TOKEN`：Brownie 设置页中显示的 **Bridge Token**
 
 ### 本地 IPC 安全细节
 
@@ -104,6 +118,12 @@ codesign --force --deep --sign - build/Brownie.app
 - **已完工 (`done`) / 出错 (`error`)** → `🧦` **赏只袜子放生**（播放放生动画 + `sock` 音效，归档任务并增加底部今日 `🧦` 计数；`done` 仅在耗时 `>= 20s` 时发通知）
 
 点击任务行可展开单行手风琴详情（同一时间仅展开 1 行）：审批命令与 `放行`、按会话绑定的可勾选便签、`git diff --numstat` 文件变更汇总、`复制 Prompt`、`切回 <App> ↗`。
+
+### 点击跳回行为 / Click-to-Jump
+
+- **Codex Desktop**：优先打开 `codex://threads/<id>` 直达对应线程；若系统无对应协议 handler，则自动回退激活 Codex 或终端窗口。
+- **本机 Antigravity**：激活 `Antigravity` 应用窗口，并提示可右键任务行复制标题后在 App 内按 **`⌘K`** 粘贴快速定位。
+- **云端 Antigravity**：搭配 [Brownie Antigravity Bridge](Extensions/brownie-antigravity-bridge/README.md) 扩展同步 `https://antigravity.google.com` 标签页后，点击条目会自动聚焦已打开的对应标签页与窗口；若标签页已关闭，则自动新建标签页打开。
 
 ### 全局快捷便签 `⌘⇧N` 与中断回归 `⌘⇧R`
 
@@ -130,8 +150,11 @@ codesign --force --deep --sign - build/Brownie.app
 Brownie/
 ├── AGENTS.md                  # 架构、协议与 UI 极简规范（Single Source of Truth）
 ├── Package.swift
+├── Extensions/
+│   └── brownie-antigravity-bridge/ # 云端 Antigravity 浏览器扩展（Chrome/Arc/Edge MV3）
 ├── Scripts/
 │   ├── bundle_app.sh          # 打包 build/Brownie.app（含 Helpers/brownie-hook）
+│   ├── brownie-remote-hook.sh # 远端/云端 VM Hook 转发脚本（BRIDGE_URL + TOKEN）
 │   └── demo_events.sh         # Hook 协议自检与模拟事件脚本
 ├── Sources/
 │   ├── BrownieCore/           # 纯 Foundation 核心库（Models、Normalizer、Installer、Socket）

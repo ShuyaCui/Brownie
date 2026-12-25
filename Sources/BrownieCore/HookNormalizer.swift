@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CoreFoundation)
+import CoreFoundation
+#endif
 
 public enum HookOutput {
     private static let antigravityEmptyJSON = Data("{}\n".utf8)
@@ -66,6 +69,7 @@ public enum HookNormalizer {
             ?? firstNonEmptyStringInArray(in: json, key: "workspacePaths")
         let promptText = firstNonEmptyString(in: json, keys: ["lastUserInput", "prompt"])
         let deepLinkURL = firstNonEmptyString(in: json, keys: deepLinkKeys)
+        let isRemote = firstBool(in: json, keys: ["is_remote", "isRemote"]) ?? false
 
         let status: AgentStatus
         var shouldUpdateTitle = false
@@ -135,7 +139,8 @@ public enum HookNormalizer {
             timestamp: now,
             shouldUpdateTitle: shouldUpdateTitle,
             clientApp: nonEmpty(clientApp),
-            deepLinkURL: deepLinkURL
+            deepLinkURL: deepLinkURL,
+            isRemote: isRemote
         )
     }
 
@@ -167,6 +172,7 @@ public enum HookNormalizer {
             keys: ["last_assistant_message", "last-assistant-message", "lastAssistantMessage", "summary", "message"]
         )
         let deepLinkURL = firstNonEmptyString(in: json, keys: deepLinkKeys)
+        let isRemote = firstBool(in: json, keys: ["is_remote", "isRemote"]) ?? false
 
         let status: AgentStatus
         var shouldUpdateTitle = false
@@ -219,7 +225,8 @@ public enum HookNormalizer {
             timestamp: now,
             shouldUpdateTitle: shouldUpdateTitle,
             clientApp: nonEmpty(clientApp),
-            deepLinkURL: deepLinkURL
+            deepLinkURL: deepLinkURL,
+            isRemote: isRemote
         )
     }
 
@@ -265,6 +272,25 @@ public enum HookNormalizer {
         for item in array {
             if let str = item as? String, let trimmed = nonEmpty(str) {
                 return trimmed
+            }
+        }
+        return nil
+    }
+
+    private static func firstBool(in dict: [String: Any], keys: [String]) -> Bool? {
+        for key in keys {
+            guard let raw = dict[key] else { continue }
+            if raw is NSNull { continue }
+            #if canImport(CoreFoundation)
+            if let num = raw as? NSNumber {
+                if CFGetTypeID(num) == CFBooleanGetTypeID() {
+                    return num.boolValue
+                }
+                continue
+            }
+            #endif
+            if type(of: raw) == Bool.self, let boolVal = raw as? Bool {
+                return boolVal
             }
         }
         return nil

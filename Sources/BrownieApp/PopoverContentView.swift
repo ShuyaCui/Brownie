@@ -516,7 +516,11 @@ struct PopoverContentView: View {
                     }
                     store.focusSession(session.id)
                 }
-                .help(session.source == .codex ? "点击直达 Codex 对应对话" : "点击切到 \(session.source.displayName)")
+                .help(
+                    session.isRemote
+                        ? "点击直达云端对应对话"
+                        : (session.source == .codex ? "点击直达 Codex 对应对话" : "点击切到 \(session.source.displayName)")
+                )
 
                 if session.status != .freeing {
                     Button {
@@ -577,7 +581,7 @@ struct PopoverContentView: View {
     }
 
     private func metadataText(for session: SessionRecord, openNotesCount: Int) -> Text {
-        let sourceName = session.source.displayName
+        let sourceName = session.isRemote ? "\(session.source.displayName) 云端" : session.source.displayName
         let elapsed = store.elapsedText(for: session)
         let notesSuffix = openNotesCount > 0 ? " · 📌\(openNotesCount)" : ""
 
