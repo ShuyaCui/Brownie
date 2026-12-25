@@ -7,7 +7,7 @@ on:
 
 jobs:
   build-and-test:
-    runs-on: xcode-27
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v4
       - name: Print Swift version

@@ -1058,7 +1058,7 @@ struct BrownieAvatarView: View {
             let accent = source == .codex ? Color.green : Color.cyan
             TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: false)) { context in
                 let angle = context.date.timeIntervalSinceReferenceDate * (.pi / 0.9)
-                let phase = 0.5 - 0.5 * Foundation.cos(angle)
+                let phase = 0.5 - 0.5 * cos(angle)
                 Circle()
                     .fill(accent)
                     .frame(width: 10, height: 10)
