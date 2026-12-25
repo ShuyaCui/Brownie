@@ -3,8 +3,17 @@ import BrownieCore
 import Foundation
 
 enum WindowFocuser {
+    private static let antigravityCandidates = [
+        "com.google.antigravity",
+        "Antigravity",
+        "Google Antigravity",
+        "com.google.antigravity-ide",
+        "Antigravity IDE"
+    ]
+
     private static let appAliases: [String: [String]] = [
-        "antigravity": ["com.google.antigravity", "Antigravity"],
+        "antigravity": antigravityCandidates,
+        "antigravity ide": ["com.google.antigravity-ide", "Antigravity IDE"],
         "codex": ["Codex", "com.openai.codex"],
         "ghostty": ["com.mitchellh.ghostty", "Ghostty"],
         "iterm": ["com.googlecode.iterm2", "iTerm2"],
@@ -59,6 +68,30 @@ enum WindowFocuser {
             return .activatedApp
         }
 
+        let primaryLaunchCandidates: [String]
+        switch source {
+        case .antigravity:
+            primaryLaunchCandidates = [
+                "com.google.antigravity",
+                "com.google.antigravity-ide",
+                "Antigravity",
+                "Google Antigravity",
+                "Antigravity IDE"
+            ]
+        case .codex:
+            primaryLaunchCandidates = ["com.openai.codex", "Codex"]
+        }
+
+        for candidate in primaryLaunchCandidates where launchApp(namedOrBundleID: candidate) {
+            return .activatedApp
+        }
+
+        if source == .antigravity,
+           let webURL = URL(string: "https://antigravity.google.com"),
+           NSWorkspace.shared.open(webURL) {
+            return .openedDeepLink(webURL)
+        }
+
         if revealInFinder(cwd: cwd) {
             return .revealedInFinder
         }
@@ -78,7 +111,7 @@ enum WindowFocuser {
 
         switch source {
         case .antigravity:
-            raw.append(contentsOf: ["Antigravity", "com.google.antigravity"])
+            raw.append(contentsOf: antigravityCandidates)
         case .codex:
             raw.append(contentsOf: [
                 "Codex",
@@ -153,6 +186,12 @@ enum WindowFocuser {
     private static func activate(_ app: NSRunningApplication) {
         if app.isHidden {
             _ = app.unhide()
+        }
+        if let bundleURL = app.bundleURL {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            config.createsNewApplicationInstance = false
+            NSWorkspace.shared.openApplication(at: bundleURL, configuration: config, completionHandler: nil)
         }
         NSApplication.shared.yieldActivation(to: app)
         _ = app.activate(options: [.activateAllWindows])
