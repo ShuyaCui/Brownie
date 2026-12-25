@@ -464,6 +464,10 @@ final class BrownieCoreTests: XCTestCase {
         XCTAssertNil(decodedDefaults.localOSTPath)
         XCTAssertNil(decodedDefaults.localOSTBookmarkData)
         XCTAssertEqual(decodedDefaults.doneNotificationMinSeconds, 20)
+        XCTAssertTrue(decodedDefaults.isFloatingPinned)
+        XCTAssertFalse(decodedDefaults.isMiniCollapsed)
+        XCTAssertNil(decodedDefaults.floatingWindowX)
+        XCTAssertNil(decodedDefaults.floatingWindowY)
 
         let note = StickyNote(scope: "global", text: "Check PR comments", createdAt: Date(timeIntervalSince1970: 1_700_000_000))
         let session = SessionRecord(

@@ -5,6 +5,7 @@ import SwiftUI
 struct PopoverContentView: View {
     let store: SessionStore
     let onOpenQuickNote: (String?) -> Void
+    var onPreferredSizeChange: (CGSize) -> Void = { _ in }
 
     @FocusState private var isRenameFieldFocused: Bool
 
@@ -12,6 +13,35 @@ struct PopoverContentView: View {
     private static let maxScrollHeight: CGFloat = 460
 
     var body: some View {
+        Group {
+            if store.settings.isMiniCollapsed && store.settings.isFloatingPinned {
+                miniFloatingPill
+            } else {
+                fullPanelContent
+            }
+        }
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.65), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(
+            GeometryReader { proxy in
+                Color.clear
+                    .onChange(of: proxy.size, initial: true) { _, newSize in
+                        onPreferredSizeChange(newSize)
+                    }
+            }
+        )
+        .animation(.easeInOut(duration: 0.16), value: store.expandedId)
+        .animation(.easeInOut(duration: 0.16), value: store.showingSettings)
+        .animation(.easeInOut(duration: 0.16), value: store.topReturnSession?.id)
+        .animation(.easeInOut(duration: 0.16), value: store.statusMessage)
+        .animation(.easeInOut(duration: 0.16), value: store.settings.isMiniCollapsed)
+    }
+
+    private var fullPanelContent: some View {
         VStack(spacing: 0) {
             headerBar
 
@@ -41,10 +71,109 @@ struct PopoverContentView: View {
             footerBar
         }
         .frame(width: Self.popoverWidth)
-        .animation(.easeInOut(duration: 0.16), value: store.expandedId)
-        .animation(.easeInOut(duration: 0.16), value: store.showingSettings)
-        .animation(.easeInOut(duration: 0.16), value: store.topReturnSession?.id)
-        .animation(.easeInOut(duration: 0.16), value: store.statusMessage)
+    }
+
+    // MARK: - Mini Floating Pill
+
+    private var miniFloatingPill: some View {
+        HStack(spacing: 6) {
+            miniLeadSprite
+                .allowsHitTesting(false)
+
+            miniStatusSummary
+                .allowsHitTesting(false)
+
+            if store.topReturnSession != nil {
+                Circle()
+                    .fill(Color.accentColor)
+                    .frame(width: 6, height: 6)
+                    .help("有未看完的会话 (⌘⇧R)")
+                    .accessibilityLabel("有未看完的会话")
+            }
+
+            Button {
+                store.toggleMiniCollapsed()
+            } label: {
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 24)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.primary.opacity(0.06))
+                    )
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("展开面板")
+            .accessibilityLabel("展开面板")
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 40)
+        .background(PanelDragArea())
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) {
+            store.toggleMiniCollapsed()
+        }
+    }
+
+    private var miniLeadSprite: some View {
+        if let lead = store.leadSession {
+            return PixelSpriteView(source: lead.source, status: lead.status, sleeping: false, size: 24)
+        }
+        if let active = store.activeSessions.first {
+            return PixelSpriteView(
+                source: active.source,
+                status: active.status,
+                sleeping: active.status == .ended,
+                size: 24
+            )
+        }
+        return PixelSpriteView(source: .antigravity, status: nil, sleeping: true, size: 24)
+    }
+
+    @ViewBuilder
+    private var miniStatusSummary: some View {
+        let waiting = store.waitingCount
+        let running = store.runningCount
+        let done = store.doneCount
+        let error = store.errorCount
+
+        if store.activeSessions.isEmpty {
+            Text("zZz")
+                .font(.system(size: 12, weight: .medium, design: .rounded))
+                .foregroundStyle(.secondary)
+        } else if waiting == 0 && running == 0 && done == 0 && error == 0 {
+            if store.activeSessions.contains(where: { $0.status == .freeing }) {
+                Text("🎉")
+                    .font(.system(size: 12))
+            } else {
+                Text("zZz")
+                    .font(.system(size: 12, weight: .medium, design: .rounded))
+                    .foregroundStyle(.secondary)
+            }
+        } else {
+            HStack(spacing: 3) {
+                if waiting > 0 {
+                    Text("⚠\(waiting)")
+                        .foregroundStyle(Color.orange)
+                }
+                if running > 0 {
+                    Text("●\(running)")
+                        .foregroundStyle(Color.accentColor)
+                }
+                if done > 0 {
+                    Text("✓\(done)")
+                        .foregroundStyle(Color.green)
+                }
+                if error > 0 {
+                    Text("!\(error)")
+                        .foregroundStyle(Color.red)
+                }
+            }
+            .font(.system(size: 12, weight: .semibold))
+            .monospacedDigit()
+        }
     }
 
     // MARK: - Header
@@ -69,17 +198,51 @@ struct PopoverContentView: View {
                 Text("Brownie")
                     .font(.system(size: 14, weight: .bold))
                     .foregroundStyle(.primary)
+                    .allowsHitTesting(false)
             }
 
             Spacer()
 
-            HStack(spacing: 4) {
+            HStack(spacing: 2) {
+                Button {
+                    store.toggleFloatingPinned()
+                } label: {
+                    Image(systemName: store.settings.isFloatingPinned ? "pin.fill" : "pin")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(store.settings.isFloatingPinned ? Color.accentColor : Color.secondary)
+                        .frame(width: 26, height: 26)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(store.settings.isFloatingPinned ? Color.accentColor.opacity(0.14) : Color.clear)
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(store.settings.isFloatingPinned ? "已悬浮置顶（跨 App 显示），点击取消置顶" : "点击悬浮置顶（跨 App 显示）")
+                .accessibilityLabel(store.settings.isFloatingPinned ? "取消悬浮置顶" : "开启悬浮置顶")
+
+                if !store.showingSettings {
+                    Button {
+                        store.toggleMiniCollapsed()
+                    } label: {
+                        Image(systemName: "minus")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 26, height: 26)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("收起为桌面小浮标")
+                    .accessibilityLabel("收起为桌面小浮标")
+                }
+
                 Button {
                     store.toggleBgm()
                 } label: {
-                    Text("🎵")
-                        .font(.system(size: 13))
-                        .frame(width: 28, height: 28)
+                    Image(systemName: "music.note")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(store.isBgmPlaying ? Color.green : Color.primary)
+                        .frame(width: 26, height: 26)
                         .background(
                             RoundedRectangle(cornerRadius: 7, style: .continuous)
                                 .fill(store.isBgmPlaying ? Color.green.opacity(0.18) : Color.clear)
@@ -94,15 +257,16 @@ struct PopoverContentView: View {
                     onOpenQuickNote(nil)
                 } label: {
                     ZStack(alignment: .topTrailing) {
-                        Text("📌")
-                            .font(.system(size: 13))
-                            .frame(width: 28, height: 28)
+                        Image(systemName: "square.and.pencil")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .frame(width: 26, height: 26)
 
                         if store.globalOpenNotesCount > 0 {
                             Circle()
                                 .fill(Color.accentColor)
                                 .frame(width: 6, height: 6)
-                                .offset(x: -5, y: 5)
+                                .offset(x: -4, y: 4)
                         }
                     }
                     .contentShape(Rectangle())
@@ -115,10 +279,10 @@ struct PopoverContentView: View {
                     cancelRename()
                     store.showingSettings.toggle()
                 } label: {
-                    Text("⚙")
-                        .font(.system(size: 13))
+                    Image(systemName: store.showingSettings ? "gearshape.fill" : "gearshape")
+                        .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(store.showingSettings ? Color.accentColor : Color.primary)
-                        .frame(width: 28, height: 28)
+                        .frame(width: 26, height: 26)
                         .background(
                             RoundedRectangle(cornerRadius: 7, style: .continuous)
                                 .fill(store.showingSettings ? Color.primary.opacity(0.10) : Color.clear)
@@ -130,8 +294,9 @@ struct PopoverContentView: View {
                 .accessibilityLabel("设置")
             }
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 12)
         .frame(height: 44)
+        .background(PanelDragArea())
     }
 
     // MARK: - Conditional Return Strip

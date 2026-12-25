@@ -663,6 +663,29 @@ final class SessionStore {
 
     // MARK: - Audio & Settings Controls
 
+    func toggleFloatingPinned() {
+        settings.isFloatingPinned.toggle()
+        if !settings.isFloatingPinned {
+            settings.isMiniCollapsed = false
+        }
+        showToast(settings.isFloatingPinned ? "已悬浮置顶 · 跨 App 显示" : "已取消置顶 · 点击外部自动收起")
+        persistState()
+    }
+
+    func toggleMiniCollapsed() {
+        settings.isMiniCollapsed.toggle()
+        if settings.isMiniCollapsed && !settings.isFloatingPinned {
+            settings.isFloatingPinned = true
+        }
+        persistState()
+    }
+
+    func updateFloatingOrigin(x: Double, y: Double) {
+        settings.floatingWindowX = x
+        settings.floatingWindowY = y
+        persistState()
+    }
+
     func toggleBgm() {
         settings.bgmEnabled.toggle()
         if settings.bgmEnabled {

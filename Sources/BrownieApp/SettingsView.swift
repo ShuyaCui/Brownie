@@ -46,7 +46,7 @@ struct SettingsView: View {
                     Toggle(
                         "Antigravity",
                         isOn: Binding(
-                            get: { store.settings.antigravityEnabled },
+                            get: { store.isAntigravityHookInstalled && store.settings.antigravityEnabled },
                             set: { store.setAntigravityEnabled($0) }
                         )
                     )
@@ -55,14 +55,14 @@ struct SettingsView: View {
                     .controlSize(.small)
                 }
 
-                if store.settings.antigravityEnabled != store.isAntigravityHookInstalled {
-                    Text(
-                        store.settings.antigravityEnabled
-                            ? "⚠ Hook 尚未写入，可重新切换启用"
-                            : "⚠ Hook 仍存在，可切换以清理"
-                    )
-                    .font(.system(size: 12))
-                    .foregroundStyle(Color.orange)
+                if !store.isAntigravityHookInstalled {
+                    Text("未写入 · 打开开关自动配置")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                } else if !store.settings.antigravityEnabled {
+                    Text("⚠ Hook 仍存在，可切换以清理")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Color.orange)
                 }
             }
 
@@ -89,7 +89,7 @@ struct SettingsView: View {
                     Toggle(
                         "Codex",
                         isOn: Binding(
-                            get: { store.settings.codexEnabled },
+                            get: { store.isCodexHookInstalled && store.settings.codexEnabled },
                             set: { store.setCodexEnabled($0) }
                         )
                     )
@@ -98,14 +98,14 @@ struct SettingsView: View {
                     .controlSize(.small)
                 }
 
-                if store.settings.codexEnabled != store.isCodexHookInstalled {
-                    Text(
-                        store.settings.codexEnabled
-                            ? "⚠ Hook 尚未写入，可重新切换启用"
-                            : "⚠ Hook 仍存在，可切换以清理"
-                    )
-                    .font(.system(size: 12))
-                    .foregroundStyle(Color.orange)
+                if !store.isCodexHookInstalled {
+                    Text("未写入 · 打开开关自动配置")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                } else if !store.settings.codexEnabled {
+                    Text("⚠ Hook 仍存在，可切换以清理")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Color.orange)
                 }
 
                 HStack(spacing: 8) {
@@ -130,6 +130,39 @@ struct SettingsView: View {
                     }
                     .buttonStyle(.plain)
                 }
+            }
+
+            Divider()
+                .opacity(0.6)
+
+            // Floating Window Pin
+            HStack(alignment: .center, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("悬浮窗口（跨 App 置顶）")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.primary)
+
+                    Text("切换应用或全屏空间时保持可见")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                Toggle(
+                    "悬浮窗口（跨 App 置顶）",
+                    isOn: Binding(
+                        get: { store.settings.isFloatingPinned },
+                        set: { newValue in
+                            if newValue != store.settings.isFloatingPinned {
+                                store.toggleFloatingPinned()
+                            }
+                        }
+                    )
+                )
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
             }
         }
     }

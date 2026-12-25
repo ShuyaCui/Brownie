@@ -162,6 +162,10 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var localOSTPath: String?
     public var localOSTBookmarkData: Data?
     public var doneNotificationMinSeconds: Int
+    public var isFloatingPinned: Bool
+    public var isMiniCollapsed: Bool
+    public var floatingWindowX: Double?
+    public var floatingWindowY: Double?
 
     public init(
         codexEnabled: Bool = true,
@@ -172,7 +176,11 @@ public struct AppSettings: Codable, Sendable, Equatable {
         bgmMode: BgmMode = .builtin,
         localOSTPath: String? = nil,
         localOSTBookmarkData: Data? = nil,
-        doneNotificationMinSeconds: Int = 20
+        doneNotificationMinSeconds: Int = 20,
+        isFloatingPinned: Bool = true,
+        isMiniCollapsed: Bool = false,
+        floatingWindowX: Double? = nil,
+        floatingWindowY: Double? = nil
     ) {
         self.codexEnabled = codexEnabled
         self.antigravityEnabled = antigravityEnabled
@@ -183,6 +191,10 @@ public struct AppSettings: Codable, Sendable, Equatable {
         self.localOSTPath = localOSTPath
         self.localOSTBookmarkData = localOSTBookmarkData
         self.doneNotificationMinSeconds = doneNotificationMinSeconds
+        self.isFloatingPinned = isFloatingPinned
+        self.isMiniCollapsed = isMiniCollapsed
+        self.floatingWindowX = floatingWindowX
+        self.floatingWindowY = floatingWindowY
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -195,6 +207,10 @@ public struct AppSettings: Codable, Sendable, Equatable {
         case localOSTPath
         case localOSTBookmarkData
         case doneNotificationMinSeconds
+        case isFloatingPinned
+        case isMiniCollapsed
+        case floatingWindowX
+        case floatingWindowY
     }
 
     public init(from decoder: Decoder) throws {
@@ -208,6 +224,10 @@ public struct AppSettings: Codable, Sendable, Equatable {
         self.localOSTPath = try container.decodeIfPresent(String.self, forKey: .localOSTPath)
         self.localOSTBookmarkData = try container.decodeIfPresent(Data.self, forKey: .localOSTBookmarkData)
         self.doneNotificationMinSeconds = try container.decodeIfPresent(Int.self, forKey: .doneNotificationMinSeconds) ?? 20
+        self.isFloatingPinned = try container.decodeIfPresent(Bool.self, forKey: .isFloatingPinned) ?? true
+        self.isMiniCollapsed = try container.decodeIfPresent(Bool.self, forKey: .isMiniCollapsed) ?? false
+        self.floatingWindowX = try container.decodeIfPresent(Double.self, forKey: .floatingWindowX)
+        self.floatingWindowY = try container.decodeIfPresent(Double.self, forKey: .floatingWindowY)
     }
 }
 

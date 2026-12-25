@@ -93,7 +93,7 @@ final class SpotlightNotePanelController: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        created.level = .floating
+        created.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
         created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         created.isOpaque = false
         created.backgroundColor = .clear
