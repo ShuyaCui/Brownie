@@ -16,7 +16,9 @@ else
     for candidate in \
         "$ROOT_DIR/build/Brownie.app/Contents/Helpers/brownie-hook" \
         "$ROOT_DIR/.build/debug/brownie-hook" \
-        "$ROOT_DIR/.build/release/brownie-hook"; do
+        "$ROOT_DIR/.build/release/brownie-hook" \
+        "$ROOT_DIR/.build/out/Products/Debug/brownie-hook" \
+        "$ROOT_DIR/.build/out/Products/Release/brownie-hook"; do
         if [[ -x "$candidate" ]]; then
             HOOK_BIN="$candidate"
             break

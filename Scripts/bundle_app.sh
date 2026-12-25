@@ -15,16 +15,24 @@ fi
 echo "==> Building release binaries (swift build -c release)..."
 swift build -c release
 
-APP_BIN="$ROOT_DIR/.build/release/Brownie"
-HOOK_BIN="$ROOT_DIR/.build/release/brownie-hook"
+BIN_DIR="$(swift build -c release --show-bin-path 2>/dev/null || true)"
+APP_BIN=""
+HOOK_BIN=""
+for dir in "$BIN_DIR" "$ROOT_DIR/.build/release" "$ROOT_DIR/.build/out/Products/Release"; do
+    if [[ -n "$dir" && -f "$dir/Brownie" && -f "$dir/brownie-hook" ]]; then
+        APP_BIN="$dir/Brownie"
+        HOOK_BIN="$dir/brownie-hook"
+        break
+    fi
+done
 
-if [[ ! -f "$APP_BIN" ]]; then
-    echo "Error: missing release binary at $APP_BIN" >&2
+if [[ -z "$APP_BIN" || ! -f "$APP_BIN" ]]; then
+    echo "Error: missing release binary 'Brownie' (checked: ${BIN_DIR:-<empty>}, $ROOT_DIR/.build/release, $ROOT_DIR/.build/out/Products/Release)" >&2
     exit 1
 fi
 
-if [[ ! -f "$HOOK_BIN" ]]; then
-    echo "Error: missing release helper binary at $HOOK_BIN" >&2
+if [[ -z "$HOOK_BIN" || ! -f "$HOOK_BIN" ]]; then
+    echo "Error: missing release helper binary 'brownie-hook'" >&2
     exit 1
 fi
 

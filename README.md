@@ -23,6 +23,8 @@ Brownie 灵感源自苏格兰民间传说中的家养小精灵（Brownie，公�
 swift test
 ```
 
+> 提示：`swift test` 依赖完整版 Xcode 附带的 `XCTest` 框架；若本机仅安装了 Command Line Tools（`xcode-select --install`），可直接跳过 `swift test` 并执行下方 `./Scripts/bundle_app.sh` 打包安装。
+
 ### 2. 直接运行 / Run via SwiftPM
 
 ```bash
