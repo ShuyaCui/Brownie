@@ -25,6 +25,24 @@ public struct ResolvedConversationTitle: Sendable, Equatable {
     }
 }
 
+public enum AntigravityRuntimeState: String, Sendable, Equatable {
+    case running
+    case idle
+}
+
+public struct ResolvedConversationMetadata: Sendable, Equatable {
+    public let title: ResolvedConversationTitle?
+    public let antigravityRuntimeState: AntigravityRuntimeState?
+
+    public init(
+        title: ResolvedConversationTitle? = nil,
+        antigravityRuntimeState: AntigravityRuntimeState? = nil
+    ) {
+        self.title = title
+        self.antigravityRuntimeState = antigravityRuntimeState
+    }
+}
+
 public actor ConversationTitleResolver {
     private struct SessionIndexCacheEntry {
         let modificationDate: Date?
@@ -60,6 +78,42 @@ public actor ConversationTitleResolver {
         for request in requests {
             if let resolved = resolve(request) {
                 results[request.sessionId] = resolved
+            }
+        }
+        return results
+    }
+
+    public func resolveMetadata(_ request: TitleLookupRequest) -> ResolvedConversationMetadata {
+        let title = resolve(request)
+        #if canImport(SQLite3)
+        let runtimeState: AntigravityRuntimeState? = {
+            guard request.source == .antigravity else { return nil }
+            let dataDirs = Self.resolveAntigravityDataDirs(
+                transcriptPath: request.transcriptPath,
+                environment: environment,
+                homeDirectory: homeDirectory
+            )
+            for dir in dataDirs {
+                let dbURL = dir.appendingPathComponent("conversation_summaries.db")
+                if let state = Self.queryAntigravityRuntimeState(at: dbURL, conversationId: request.sessionId) {
+                    return state
+                }
+            }
+            return nil
+        }()
+        #else
+        let runtimeState: AntigravityRuntimeState? = nil
+        #endif
+        return ResolvedConversationMetadata(title: title, antigravityRuntimeState: runtimeState)
+    }
+
+    public func resolveMetadataBatch(_ requests: [TitleLookupRequest]) -> [String: ResolvedConversationMetadata] {
+        var results: [String: ResolvedConversationMetadata] = [:]
+        results.reserveCapacity(requests.count)
+        for request in requests {
+            let meta = resolveMetadata(request)
+            if meta.title != nil || meta.antigravityRuntimeState != nil {
+                results[request.sessionId] = meta
             }
         }
         return results
@@ -885,6 +939,41 @@ public actor ConversationTitleResolver {
             }
         }
 
+        return nil
+    }
+
+    public static func queryAntigravityRuntimeState(at dbURL: URL, conversationId: String) -> AntigravityRuntimeState? {
+        guard let db = openReadOnlySQLite(at: dbURL) else {
+            return nil
+        }
+        defer { sqlite3_close(db) }
+
+        var stmt: OpaquePointer?
+        let sql = "SELECT status, not_fully_idle, killed FROM conversation_summaries WHERE conversation_id = ? LIMIT 1;"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let prepared = stmt else {
+            if let stmt { sqlite3_finalize(stmt) }
+            return nil
+        }
+        defer { sqlite3_finalize(prepared) }
+
+        sqlite3_bind_text(prepared, 1, conversationId, -1, sqliteTransient)
+        guard sqlite3_step(prepared) == SQLITE_ROW else {
+            return nil
+        }
+
+        let statusText = columnString(prepared, index: 0)?.uppercased() ?? ""
+        let notFullyIdle = sqlite3_column_int(prepared, 1)
+        let killed = sqlite3_column_int(prepared, 2)
+
+        if killed != 0 {
+            return .idle
+        }
+        if statusText.contains("RUNNING") || notFullyIdle != 0 {
+            return .running
+        }
+        if statusText == "CASCADE_RUN_STATUS_IDLE" && notFullyIdle == 0 {
+            return .idle
+        }
         return nil
     }
     #endif

@@ -110,6 +110,8 @@ final class SessionStore {
     private var isTitleRefreshInFlight: Bool = false
     @ObservationIgnored
     private var lastTitleLookupAtBySession: [String: Date] = [:]
+    @ObservationIgnored
+    private var antigravityIdleStreakBySessionId: [String: Int] = [:]
 
     private static let dayFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -342,6 +344,8 @@ final class SessionStore {
                 return
             }
         }
+
+        antigravityIdleStreakBySessionId.removeValue(forKey: event.sessionId)
 
         let existingIndex = sessions.firstIndex(where: { $0.id == event.sessionId })
         var previousStatus: AgentStatus?
@@ -1436,10 +1440,14 @@ final class SessionStore {
         for record in sessions {
             guard !record.isArchived,
                   record.status != .freeing,
-                  !record.isTitleCustom,
-                  record.titleSource != .custom,
                   !record.isRemote,
                   !record.id.hasPrefix("demo-") else {
+                continue
+            }
+            let needsTitle = !record.isTitleCustom && record.titleSource != .custom
+            let needsRuntimeCheck = record.source == .antigravity
+                && (record.status == .running || record.status == .done)
+            guard needsTitle || needsRuntimeCheck else {
                 continue
             }
             if !force,
@@ -1461,10 +1469,91 @@ final class SessionStore {
         isTitleRefreshInFlight = true
         let resolver = titleResolver
         Task { @MainActor [weak self] in
-            let resolvedMap = await resolver.resolveBatch(requests)
+            let metadataMap = await resolver.resolveMetadataBatch(requests)
             guard let self else { return }
             self.isTitleRefreshInFlight = false
-            self.applyResolvedTitles(resolvedMap)
+            self.applyResolvedMetadata(metadataMap)
+        }
+    }
+
+    private func applyResolvedMetadata(_ metadataMap: [String: ResolvedConversationMetadata]) {
+        guard !metadataMap.isEmpty else { return }
+        let nowDate = Date()
+        var didChange = false
+        var lullabyDirty = false
+        var newlyCompletedSessions: [SessionRecord] = []
+
+        for index in sessions.indices {
+            let record = sessions[index]
+            guard let meta = metadataMap[record.id] else {
+                continue
+            }
+
+            if !record.isTitleCustom,
+               record.titleSource != .custom,
+               let resolved = meta.title {
+                let shouldUpgradeCanonical = resolved.source == .canonical
+                    && (record.titleSource != .canonical || record.title != resolved.title)
+                let shouldUpgradeFallback = resolved.source == .prompt
+                    && record.titleSource == .fallback
+                    && record.title != resolved.title
+                if shouldUpgradeCanonical || shouldUpgradeFallback {
+                    sessions[index].title = resolved.title
+                    sessions[index].titleSource = resolved.source
+                    didChange = true
+                }
+            }
+
+            if record.source == .antigravity,
+               !record.isRemote,
+               !record.isArchived,
+               record.status != .freeing,
+               let runtimeState = meta.antigravityRuntimeState {
+                let ageSinceLastEvent = nowDate.timeIntervalSince(record.lastEventAt)
+                guard ageSinceLastEvent >= 4.0 else {
+                    continue
+                }
+
+                switch runtimeState {
+                case .running:
+                    antigravityIdleStreakBySessionId.removeValue(forKey: record.id)
+                    if record.status == .done && ageSinceLastEvent < 1800 {
+                        sessions[index].status = .running
+                        sessions[index].endedAt = nil
+                        sessions[index].pendingCommand = nil
+                        didChange = true
+                        lullabyDirty = true
+                    }
+
+                case .idle:
+                    if record.status == .running {
+                        let streak = antigravityIdleStreakBySessionId[record.id, default: 0] + 1
+                        if streak >= 2 {
+                            antigravityIdleStreakBySessionId.removeValue(forKey: record.id)
+                            sessions[index].status = .done
+                            sessions[index].endedAt = nowDate
+                            sessions[index].pendingCommand = nil
+                            didChange = true
+                            lullabyDirty = true
+                            newlyCompletedSessions.append(sessions[index])
+                        } else {
+                            antigravityIdleStreakBySessionId[record.id] = streak
+                        }
+                    } else {
+                        antigravityIdleStreakBySessionId.removeValue(forKey: record.id)
+                    }
+                }
+            }
+        }
+
+        if didChange {
+            persistState()
+        }
+        if lullabyDirty {
+            audio.setLullabyMode(activeSessions.isEmpty)
+        }
+        for completed in newlyCompletedSessions {
+            handleStatusTransition(to: .done, record: completed)
         }
     }
 

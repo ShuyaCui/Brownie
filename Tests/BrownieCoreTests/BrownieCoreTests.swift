@@ -1442,6 +1442,130 @@ final class BrownieCoreTests: XCTestCase {
     }
     #endif
 
+    // MARK: - Antigravity Background Task Lifecycle
+
+    func testAntigravityStopFullyIdleAndCancellation() {
+        let bgWaitData = Data("""
+        {
+          "conversationId": "892b5083-49d6-436f-b866-3418ce20835f",
+          "terminationReason": "NO_TOOL_CALL",
+          "fullyIdle": false
+        }
+        """.utf8)
+        let bgWait = HookNormalizer.normalize(source: .antigravity, eventName: "Stop", stdinData: bgWaitData)
+        XCTAssertEqual(bgWait?.status, .running)
+
+        let bgWaitSnake = Data("""
+        {
+          "conversationId": "892b5083-49d6-436f-b866-3418ce20835f",
+          "fully_idle": false
+        }
+        """.utf8)
+        let bgWaitSnakeEvent = HookNormalizer.normalize(source: .antigravity, eventName: "Stop", stdinData: bgWaitSnake)
+        XCTAssertEqual(bgWaitSnakeEvent?.status, .running)
+
+        let canceledData = Data("""
+        {
+          "conversationId": "892b5083-49d6-436f-b866-3418ce20835f",
+          "terminationReason": "USER_CANCELED",
+          "fullyIdle": false
+        }
+        """.utf8)
+        let canceled = HookNormalizer.normalize(source: .antigravity, eventName: "Stop", stdinData: canceledData)
+        XCTAssertEqual(canceled?.status, .done)
+
+        let errorData = Data("""
+        {
+          "conversationId": "892b5083-49d6-436f-b866-3418ce20835f",
+          "terminationReason": "ERROR",
+          "fullyIdle": false,
+          "error": "boom"
+        }
+        """.utf8)
+        let errEvent = HookNormalizer.normalize(source: .antigravity, eventName: "Stop", stdinData: errorData)
+        XCTAssertEqual(errEvent?.status, .error)
+        XCTAssertEqual(errEvent?.summary, "boom")
+
+        let trueIdleData = Data("""
+        {
+          "conversationId": "892b5083-49d6-436f-b866-3418ce20835f",
+          "terminationReason": "NO_TOOL_CALL",
+          "fullyIdle": true
+        }
+        """.utf8)
+        let trueIdle = HookNormalizer.normalize(source: .antigravity, eventName: "Stop", stdinData: trueIdleData)
+        XCTAssertEqual(trueIdle?.status, .done)
+
+        let omittedIdleData = Data("""
+        {
+          "conversationId": "892b5083-49d6-436f-b866-3418ce20835f",
+          "terminationReason": "NO_TOOL_CALL"
+        }
+        """.utf8)
+        let omittedIdle = HookNormalizer.normalize(source: .antigravity, eventName: "Stop", stdinData: omittedIdleData)
+        XCTAssertEqual(omittedIdle?.status, .done)
+    }
+
+    #if canImport(SQLite3)
+    func testAntigravityRuntimeStateSQLiteQueries() async throws {
+        let fm = FileManager.default
+        let tempHome = try makeTempDirectory()
+        defer { try? fm.removeItem(at: tempHome) }
+
+        let agDir = tempHome.appendingPathComponent(".gemini/antigravity", isDirectory: true)
+        try fm.createDirectory(at: agDir, withIntermediateDirectories: true)
+
+        let modernDB = agDir.appendingPathComponent("conversation_summaries.db")
+        try executeSQL(at: modernDB, statements: [
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, status TEXT, not_fully_idle INTEGER, killed INTEGER);",
+            "INSERT INTO conversation_summaries VALUES ('bg-cospan', 'Cospan Review', 'CASCADE_RUN_STATUS_IDLE', 1, 0);",
+            "INSERT INTO conversation_summaries VALUES ('active-run', 'Active Run', 'CASCADE_RUN_STATUS_RUNNING', 0, 0);",
+            "INSERT INTO conversation_summaries VALUES ('truly-idle', 'Truly Idle', 'CASCADE_RUN_STATUS_IDLE', 0, 0);",
+            "INSERT INTO conversation_summaries VALUES ('killed-task', 'Killed Task', 'CASCADE_RUN_STATUS_RUNNING', 1, 1);",
+            "INSERT INTO conversation_summaries VALUES ('waiting-user', 'Waiting User', 'CASCADE_RUN_STATUS_WAITING_FOR_USER', 0, 0);"
+        ])
+
+        XCTAssertEqual(
+            ConversationTitleResolver.queryAntigravityRuntimeState(at: modernDB, conversationId: "bg-cospan"),
+            .running
+        )
+        XCTAssertEqual(
+            ConversationTitleResolver.queryAntigravityRuntimeState(at: modernDB, conversationId: "active-run"),
+            .running
+        )
+        XCTAssertEqual(
+            ConversationTitleResolver.queryAntigravityRuntimeState(at: modernDB, conversationId: "truly-idle"),
+            .idle
+        )
+        XCTAssertEqual(
+            ConversationTitleResolver.queryAntigravityRuntimeState(at: modernDB, conversationId: "killed-task"),
+            .idle
+        )
+        XCTAssertNil(
+            ConversationTitleResolver.queryAntigravityRuntimeState(at: modernDB, conversationId: "waiting-user")
+        )
+
+        let resolver = ConversationTitleResolver(homeDirectory: tempHome, environment: [:])
+        let meta = await resolver.resolveMetadata(TitleLookupRequest(sessionId: "bg-cospan", source: .antigravity))
+        XCTAssertEqual(meta.title, ResolvedConversationTitle(title: "Cospan Review", source: .canonical))
+        XCTAssertEqual(meta.antigravityRuntimeState, .running)
+
+        // Legacy schema without status/not_fully_idle/killed returns nil runtimeState while still resolving title.
+        let legacyDB = tempHome.appendingPathComponent("legacy_summaries.db")
+        try executeSQL(at: legacyDB, statements: [
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT);",
+            "INSERT INTO conversation_summaries VALUES ('legacy-id', 'Legacy Conversation');"
+        ])
+        XCTAssertNil(
+            ConversationTitleResolver.queryAntigravityRuntimeState(at: legacyDB, conversationId: "legacy-id")
+        )
+        XCTAssertEqual(
+            ConversationTitleResolver.queryAntigravitySummariesDatabase(at: legacyDB, conversationId: "legacy-id"),
+            "Legacy Conversation"
+        )
+    }
+    #endif
+
     // MARK: - Test Helpers
 
     private func makeTempDirectory() throws -> URL {

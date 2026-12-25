@@ -119,9 +119,17 @@ public enum HookNormalizer {
         case "Stop":
             let terminationReason = firstNonEmptyString(in: json, keys: ["terminationReason"])
             let errorText = firstNonEmptyString(in: json, keys: ["error"])
-            if terminationReason?.uppercased() == "ERROR" {
+            let fullyIdle = firstBool(in: json, keys: ["fullyIdle", "fully_idle"])
+            let upperReason = terminationReason?.uppercased()
+            if upperReason == "ERROR" {
                 status = .error
                 summary = errorText ?? terminationReason
+            } else if upperReason == "USER_CANCELED" {
+                status = .done
+                summary = errorText
+            } else if fullyIdle == false {
+                status = .running
+                summary = errorText
             } else {
                 status = .done
                 summary = errorText
@@ -135,7 +143,10 @@ public enum HookNormalizer {
             explicit: explicitSessionId,
             source: .antigravity,
             cwd: cwd,
-            hasContent: promptText != nil || pendingCommand != nil || summary != nil || (effectiveEvent == "Stop" && json["terminationReason"] != nil)
+            hasContent: promptText != nil
+                || pendingCommand != nil
+                || summary != nil
+                || (effectiveEvent == "Stop" && (json["terminationReason"] != nil || json["fullyIdle"] != nil || json["fully_idle"] != nil))
         ) else {
             return nil
         }
