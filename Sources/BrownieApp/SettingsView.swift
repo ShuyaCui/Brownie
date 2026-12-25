@@ -69,6 +69,41 @@ struct SettingsView: View {
             Divider()
                 .opacity(0.6)
 
+            // Antigravity Desktop Sync (Accessibility)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .center, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Antigravity 桌面同步")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.primary)
+
+                        Text("同步桌面 App 里的 Remote / Local 对话 · 点击直达")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+
+                    Spacer()
+
+                    Toggle(
+                        "Antigravity 桌面同步",
+                        isOn: Binding(
+                            get: { store.settings.antigravityDesktopSyncEnabled },
+                            set: { store.setAntigravityDesktopSyncEnabled($0) }
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                }
+
+                desktopSyncStatusRow
+            }
+
+            Divider()
+                .opacity(0.6)
+
             // Codex
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .center, spacing: 8) {
@@ -130,7 +165,7 @@ struct SettingsView: View {
                                 )
                         }
                         .buttonStyle(.plain)
-                        .help("复制查看与审批命令并切到终端")
+                        .help("复制 codex --no-daemon 并切到终端审批 /hooks")
 
                         Button {
                             store.openCodexConfigFile()
@@ -151,7 +186,7 @@ struct SettingsView: View {
                 }
 
                 if store.isCodexHookInstalled && !store.settings.codexHasReceivedEvent {
-                    Text("在 Codex 中显示为「Brownie 状态同步」或「Hook 1」· 改完需重启 Codex，或点「终端信任」审批 /hooks")
+                    Text("点「终端信任」粘贴 codex --no-daemon 回车，输入 /hooks 按 t 信任")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -161,11 +196,11 @@ struct SettingsView: View {
             Divider()
                 .opacity(0.6)
 
-            // Cloud Antigravity Bridge
+            // Web Antigravity Bridge
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .center, spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("云端 Antigravity 桥接")
+                        Text("网页版 Antigravity 桥接")
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(.primary)
 
@@ -196,7 +231,7 @@ struct SettingsView: View {
                     Spacer()
 
                     Toggle(
-                        "云端 Antigravity 桥接",
+                        "网页版 Antigravity 桥接",
                         isOn: Binding(
                             get: { store.settings.remoteBridgeEnabled },
                             set: { store.setRemoteBridgeEnabled($0) }
@@ -273,6 +308,101 @@ struct SettingsView: View {
                 .labelsHidden()
                 .toggleStyle(.switch)
                 .controlSize(.small)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var desktopSyncStatusRow: some View {
+        switch store.desktopSyncState {
+        case .disabled:
+            Text("已暂停")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+
+        case .permissionRequired:
+            HStack(spacing: 8) {
+                Text("待授「辅助功能」权限")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Color.orange)
+
+                Spacer()
+
+                Button {
+                    store.requestAccessibilityPermission()
+                } label: {
+                    Text("开启权限")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color.primary.opacity(0.08))
+                        )
+                }
+                .buttonStyle(.plain)
+                .help("打开系统设置授权「辅助功能」以同步桌面 App")
+            }
+
+        case .appNotRunning:
+            Text("等待 Antigravity 启动")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+
+        case .windowHidden:
+            HStack(spacing: 8) {
+                Text("窗口隐藏或在独立全屏空间")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Color.orange)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer()
+
+                Button {
+                    store.copyAntigravityDiagnostic()
+                } label: {
+                    Text("复制诊断")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color.primary.opacity(0.08))
+                        )
+                }
+                .buttonStyle(.plain)
+                .help("复制桌面同步只读诊断信息到剪贴板")
+            }
+
+        case .active(let totalCount, let activeCount):
+            HStack(spacing: 8) {
+                Text("✓ 已连接 · \(totalCount) 条（\(activeCount) 活跃）")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Color.green)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer()
+
+                Button {
+                    store.copyAntigravityDiagnostic()
+                } label: {
+                    Text("复制诊断")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color.primary.opacity(0.08))
+                        )
+                }
+                .buttonStyle(.plain)
+                .help("复制桌面同步只读诊断信息到剪贴板")
             }
         }
     }

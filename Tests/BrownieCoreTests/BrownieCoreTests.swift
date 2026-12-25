@@ -909,6 +909,159 @@ final class BrownieCoreTests: XCTestCase {
         let defaultSettings = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
         XCTAssertTrue(defaultSettings.remoteBridgeEnabled)
         XCTAssertEqual(defaultSettings.remoteBridgePort, 47821)
+        XCTAssertTrue(defaultSettings.antigravityDesktopSyncEnabled)
+    }
+
+    // MARK: - DesktopSidebarParser & Desktop Sync Settings
+
+    func testAppSettingsDesktopSyncBackwardCompatibility() throws {
+        let legacyJSON = Data("""
+        {"codexEnabled":true,"antigravityEnabled":true,"remoteBridgePort":47821}
+        """.utf8)
+        let decoded = try JSONDecoder().decode(AppSettings.self, from: legacyJSON)
+        XCTAssertTrue(decoded.antigravityDesktopSyncEnabled)
+
+        let disabledJSON = Data("""
+        {"antigravityDesktopSyncEnabled":false}
+        """.utf8)
+        let decodedDisabled = try JSONDecoder().decode(AppSettings.self, from: disabledJSON)
+        XCTAssertFalse(decodedDisabled.antigravityDesktopSyncEnabled)
+    }
+
+    func testDesktopSidebarParserSectionsAndSpinner() {
+        let windowFrame = AXRect(x: 0, y: 0, width: 1200, height: 800)
+        let nodes: [AXNodeSnapshot] = [
+            AXNodeSnapshot(index: 0, parentIndex: nil, depth: 0, role: "AXWindow", frame: windowFrame),
+            // Needs you (English)
+            AXNodeSnapshot(index: 1, parentIndex: 0, depth: 1, role: "AXHeading", value: "Needs you (1)", frame: AXRect(x: 16, y: 80, width: 220, height: 22)),
+            AXNodeSnapshot(index: 2, parentIndex: 0, depth: 1, role: "AXButton", title: "Deploy staging cluster", frame: AXRect(x: 12, y: 110, width: 240, height: 36), isPressActionable: true),
+            // Working (English)
+            AXNodeSnapshot(index: 3, parentIndex: 0, depth: 1, role: "AXHeading", value: "Working", frame: AXRect(x: 16, y: 160, width: 220, height: 22)),
+            AXNodeSnapshot(index: 4, parentIndex: 0, depth: 1, role: "AXRow", frame: AXRect(x: 12, y: 190, width: 240, height: 38), isPressActionable: true),
+            AXNodeSnapshot(index: 5, parentIndex: 4, depth: 2, role: "AXStaticText", value: "Refactor auth middleware", frame: AXRect(x: 24, y: 196, width: 180, height: 18)),
+            // Unread (Chinese)
+            AXNodeSnapshot(index: 6, parentIndex: 0, depth: 1, role: "AXHeading", value: "未读 1", frame: AXRect(x: 16, y: 240, width: 220, height: 22)),
+            AXNodeSnapshot(index: 7, parentIndex: 0, depth: 1, role: "AXLink", title: "整理发版说明", url: "https://antigravity.google.com/c/11111111-2222-3333-4444-555555555555", frame: AXRect(x: 12, y: 270, width: 240, height: 36), isPressActionable: true),
+            // Recent with spinner child
+            AXNodeSnapshot(index: 8, parentIndex: 0, depth: 1, role: "AXHeading", value: "最近", frame: AXRect(x: 16, y: 320, width: 220, height: 22)),
+            AXNodeSnapshot(index: 9, parentIndex: 0, depth: 1, role: "AXButton", frame: AXRect(x: 12, y: 350, width: 240, height: 38), isPressActionable: true),
+            AXNodeSnapshot(index: 10, parentIndex: 9, depth: 2, role: "AXStaticText", value: "Run nightly benchmark", frame: AXRect(x: 24, y: 358, width: 170, height: 18)),
+            AXNodeSnapshot(index: 11, parentIndex: 9, depth: 2, role: "AXBusyIndicator", frame: AXRect(x: 220, y: 360, width: 14, height: 14), isBusy: true),
+            // Chinese waiting & running sections
+            AXNodeSnapshot(index: 12, parentIndex: 0, depth: 1, role: "AXHeading", value: "等待审批", frame: AXRect(x: 16, y: 400, width: 220, height: 22)),
+            AXNodeSnapshot(index: 13, parentIndex: 0, depth: 1, role: "AXButton", title: "数据库迁移检查", frame: AXRect(x: 12, y: 430, width: 240, height: 36), isPressActionable: true),
+            AXNodeSnapshot(index: 14, parentIndex: 0, depth: 1, role: "AXHeading", value: "运行中", frame: AXRect(x: 16, y: 480, width: 220, height: 22)),
+            AXNodeSnapshot(index: 15, parentIndex: 0, depth: 1, role: "AXButton", title: "构建发布包", frame: AXRect(x: 12, y: 510, width: 240, height: 36), isPressActionable: true)
+        ]
+
+        let result = DesktopSidebarParser.parse(windowFrame: windowFrame, windowTitle: "Antigravity", nodes: nodes)
+        XCTAssertEqual(result.conversations.count, 6)
+
+        let byTitle = Dictionary(uniqueKeysWithValues: result.conversations.map { ($0.title, $0) })
+        XCTAssertEqual(byTitle["Deploy staging cluster"]?.status, .waiting)
+        XCTAssertEqual(byTitle["Deploy staging cluster"]?.shouldSurface, true)
+        XCTAssertEqual(byTitle["Refactor auth middleware"]?.status, .running)
+        XCTAssertEqual(byTitle["整理发版说明"]?.status, .done)
+        XCTAssertEqual(byTitle["整理发版说明"]?.isUnread, true)
+        XCTAssertEqual(byTitle["整理发版说明"]?.shouldSurface, true)
+        XCTAssertEqual(byTitle["整理发版说明"]?.sessionId, "11111111-2222-3333-4444-555555555555")
+        XCTAssertEqual(byTitle["Run nightly benchmark"]?.status, .running)
+        XCTAssertEqual(byTitle["数据库迁移检查"]?.status, .waiting)
+        XCTAssertEqual(byTitle["构建发布包"]?.status, .running)
+    }
+
+    func testDesktopSidebarParserTitleFalsePositiveGuardAndChromeFiltering() {
+        let windowFrame = AXRect(x: 0, y: 0, width: 1200, height: 800)
+        let nodes: [AXNodeSnapshot] = [
+            AXNodeSnapshot(index: 0, parentIndex: nil, depth: 0, role: "AXWindow", frame: windowFrame),
+            // Static nav/chrome items that must be filtered out
+            AXNodeSnapshot(index: 1, parentIndex: 0, depth: 1, role: "AXButton", title: "New Conversation", frame: AXRect(x: 12, y: 40, width: 200, height: 32)),
+            AXNodeSnapshot(index: 2, parentIndex: 0, depth: 1, role: "AXButton", title: "Projects", frame: AXRect(x: 12, y: 80, width: 200, height: 32)),
+            AXNodeSnapshot(index: 3, parentIndex: 0, depth: 1, role: "AXButton", title: "Plugins", frame: AXRect(x: 12, y: 120, width: 200, height: 32)),
+            AXNodeSnapshot(index: 4, parentIndex: 0, depth: 1, role: "AXButton", title: "Settings", frame: AXRect(x: 12, y: 160, width: 200, height: 32)),
+            AXNodeSnapshot(index: 5, parentIndex: 0, depth: 1, role: "AXButton", title: "Remote", frame: AXRect(x: 12, y: 200, width: 200, height: 32)),
+            AXNodeSnapshot(index: 6, parentIndex: 0, depth: 1, role: "AXButton", title: "新对话", frame: AXRect(x: 12, y: 240, width: 200, height: 32)),
+            AXNodeSnapshot(index: 7, parentIndex: 0, depth: 1, role: "AXButton", title: "设置", frame: AXRect(x: 12, y: 280, width: 200, height: 32)),
+            // Recent section with risky titles that contain "error" and "approve"
+            AXNodeSnapshot(index: 8, parentIndex: 0, depth: 1, role: "AXHeading", value: "Recent", frame: AXRect(x: 16, y: 320, width: 200, height: 22)),
+            AXNodeSnapshot(index: 9, parentIndex: 0, depth: 1, role: "AXButton", title: "Fix login error", frame: AXRect(x: 12, y: 350, width: 240, height: 36)),
+            AXNodeSnapshot(index: 10, parentIndex: 0, depth: 1, role: "AXButton", title: "Approve PR workflow", frame: AXRect(x: 12, y: 392, width: 240, height: 36))
+        ]
+
+        let result = DesktopSidebarParser.parse(windowFrame: windowFrame, windowTitle: "Google Antigravity", nodes: nodes)
+        XCTAssertEqual(result.conversations.count, 2)
+        for conv in result.conversations {
+            XCTAssertEqual(conv.status, .done)
+            XCTAssertFalse(conv.isUnread)
+            XCTAssertFalse(conv.shouldSurface)
+        }
+    }
+
+    func testDesktopSidebarParserActiveMainPaneEnrichment() {
+        let windowFrame = AXRect(x: 0, y: 0, width: 1200, height: 800)
+
+        // 1. Selected sidebar conversation upgraded to waiting with pendingCommand
+        let waitingNodes: [AXNodeSnapshot] = [
+            AXNodeSnapshot(index: 0, parentIndex: nil, depth: 0, role: "AXWindow", frame: windowFrame),
+            AXNodeSnapshot(index: 1, parentIndex: 0, depth: 1, role: "AXHeading", value: "Recent", frame: AXRect(x: 16, y: 60, width: 200, height: 20)),
+            AXNodeSnapshot(index: 2, parentIndex: 0, depth: 1, role: "AXButton", title: "Migrate database schema", frame: AXRect(x: 12, y: 90, width: 240, height: 36), isSelected: true, isPressActionable: true),
+            // Main pane approval dialog
+            AXNodeSnapshot(index: 3, parentIndex: 0, depth: 1, role: "AXGroup", frame: AXRect(x: 420, y: 300, width: 520, height: 180)),
+            AXNodeSnapshot(index: 4, parentIndex: 3, depth: 2, role: "AXStaticText", value: "Run DROP TABLE temp_logs?", frame: AXRect(x: 440, y: 320, width: 420, height: 24)),
+            AXNodeSnapshot(index: 5, parentIndex: 3, depth: 2, role: "AXButton", title: "Allow once", frame: AXRect(x: 440, y: 360, width: 120, height: 32)),
+            AXNodeSnapshot(index: 6, parentIndex: 3, depth: 2, role: "AXButton", title: "Deny", frame: AXRect(x: 580, y: 360, width: 90, height: 32))
+        ]
+        let waitingResult = DesktopSidebarParser.parse(windowFrame: windowFrame, windowTitle: "Antigravity", nodes: waitingNodes)
+        XCTAssertEqual(waitingResult.activePaneStatus, .waiting)
+        XCTAssertEqual(waitingResult.activePanePendingCommand, "Run DROP TABLE temp_logs?")
+        XCTAssertEqual(waitingResult.conversations.count, 1)
+        XCTAssertEqual(waitingResult.conversations[0].title, "Migrate database schema")
+        XCTAssertEqual(waitingResult.conversations[0].status, .waiting)
+        XCTAssertEqual(waitingResult.conversations[0].pendingCommand, "Run DROP TABLE temp_logs?")
+
+        // 2. Collapsed sidebar with Stop button synthesizes running conversation from main heading
+        let collapsedRunningNodes: [AXNodeSnapshot] = [
+            AXNodeSnapshot(index: 0, parentIndex: nil, depth: 0, role: "AXWindow", frame: windowFrame),
+            AXNodeSnapshot(index: 1, parentIndex: 0, depth: 1, role: "AXHeading", title: "Build release bundle", frame: AXRect(x: 440, y: 60, width: 320, height: 28)),
+            AXNodeSnapshot(index: 2, parentIndex: 0, depth: 1, role: "AXButton", title: "Stop generating", frame: AXRect(x: 780, y: 700, width: 140, height: 32))
+        ]
+        let runningResult = DesktopSidebarParser.parse(windowFrame: windowFrame, windowTitle: "Antigravity", nodes: collapsedRunningNodes)
+        XCTAssertEqual(runningResult.activePaneStatus, .running)
+        XCTAssertEqual(runningResult.conversations.count, 1)
+        XCTAssertEqual(runningResult.conversations[0].title, "Build release bundle")
+        XCTAssertEqual(runningResult.conversations[0].status, .running)
+        XCTAssertEqual(runningResult.conversations[0].nodeIndex, -1)
+    }
+
+    func testDesktopSidebarParserStableSessionIdDeterminism() {
+        XCTAssertEqual(
+            DesktopSidebarParser.stableSessionId(
+                url: "https://antigravity.google.com/conversations/ABCDEF12-3456-7890-ABCD-EF1234567890",
+                title: "Ignored title"
+            ),
+            "abcdef12-3456-7890-abcd-ef1234567890"
+        )
+        XCTAssertEqual(
+            DesktopSidebarParser.stableSessionId(
+                url: "https://antigravity.google.com/c/conv_alpha-42",
+                title: "Ignored title"
+            ),
+            "conv_alpha-42"
+        )
+        XCTAssertEqual(
+            DesktopSidebarParser.stableSessionId(
+                url: "conversation://my-thread-99",
+                title: "Ignored title"
+            ),
+            "my-thread-99"
+        )
+
+        let id1 = DesktopSidebarParser.stableSessionId(url: nil, title: "Fix Cache Miss… - Google Antigravity")
+        let id2 = DesktopSidebarParser.stableSessionId(url: nil, title: "  fix  cache miss  ")
+        let id3 = DesktopSidebarParser.stableSessionId(url: "https://antigravity.google.com/settings", title: "Fix Cache Miss")
+        XCTAssertTrue(id1.hasPrefix("ag-desk-"))
+        XCTAssertEqual(id1, id2)
+        XCTAssertEqual(id1, id3)
     }
 
     // MARK: - Test Helpers

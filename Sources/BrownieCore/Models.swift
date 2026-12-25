@@ -257,6 +257,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var floatingWindowY: Double?
     public var remoteBridgeEnabled: Bool
     public var remoteBridgePort: Int
+    public var antigravityDesktopSyncEnabled: Bool
 
     public init(
         codexEnabled: Bool = true,
@@ -273,7 +274,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
         floatingWindowX: Double? = nil,
         floatingWindowY: Double? = nil,
         remoteBridgeEnabled: Bool = true,
-        remoteBridgePort: Int = 47821
+        remoteBridgePort: Int = 47821,
+        antigravityDesktopSyncEnabled: Bool = true
     ) {
         self.codexEnabled = codexEnabled
         self.antigravityEnabled = antigravityEnabled
@@ -290,6 +292,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         self.floatingWindowY = floatingWindowY
         self.remoteBridgeEnabled = remoteBridgeEnabled
         self.remoteBridgePort = remoteBridgePort
+        self.antigravityDesktopSyncEnabled = antigravityDesktopSyncEnabled
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -308,6 +311,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         case floatingWindowY
         case remoteBridgeEnabled
         case remoteBridgePort
+        case antigravityDesktopSyncEnabled
     }
 
     public init(from decoder: Decoder) throws {
@@ -327,6 +331,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         self.floatingWindowY = try container.decodeIfPresent(Double.self, forKey: .floatingWindowY)
         self.remoteBridgeEnabled = try container.decodeIfPresent(Bool.self, forKey: .remoteBridgeEnabled) ?? true
         self.remoteBridgePort = try container.decodeIfPresent(Int.self, forKey: .remoteBridgePort) ?? 47821
+        self.antigravityDesktopSyncEnabled = try container.decodeIfPresent(Bool.self, forKey: .antigravityDesktopSyncEnabled) ?? true
     }
 }
 

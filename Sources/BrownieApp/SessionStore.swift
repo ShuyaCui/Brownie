@@ -27,6 +27,7 @@ final class SessionStore {
     private(set) var isCodexHookInstalled: Bool = false
     private(set) var isRemoteBridgeListening: Bool = false
     private(set) var isRemoteExtensionConnected: Bool = false
+    private(set) var desktopSyncState: AntigravityDesktopSyncState = .disabled
     private(set) var now: Date = Date()
 
     var remoteBridgePort: Int { httpBridge.config.port }
@@ -36,6 +37,8 @@ final class SessionStore {
     private let socketServer: SocketServer
     @ObservationIgnored
     private let httpBridge: LocalHTTPBridge
+    @ObservationIgnored
+    private let desktopObserver = AntigravityDesktopObserver()
     @ObservationIgnored
     private let audio: AudioManager
     @ObservationIgnored
@@ -65,6 +68,12 @@ final class SessionStore {
     private var pokeLineCursor: [String: Int] = [:]
     @ObservationIgnored
     private var testEventCounter: Int = 0
+    @ObservationIgnored
+    private var trackedDesktopSessionIds: Set<String> = []
+    @ObservationIgnored
+    private var desktopIdleStreakBySessionId: [String: Int] = [:]
+    @ObservationIgnored
+    private var desktopCanonicalTitles: [String: String] = [:]
 
     private static let dayFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -121,6 +130,9 @@ final class SessionStore {
         }
         self.httpBridge.onSnapshot = { [weak self] events, clientApp in
             self?.ingestRemoteSnapshot(events, clientApp: clientApp)
+        }
+        self.desktopObserver.onPoll = { [weak self] output in
+            self?.handleDesktopPoll(output)
         }
 
         applyLoadedState(loadedState)
@@ -222,6 +234,10 @@ final class SessionStore {
             httpBridge.start()
         }
 
+        if settings.antigravityDesktopSyncEnabled {
+            desktopObserver.start()
+        }
+
         let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.onTick()
@@ -237,6 +253,7 @@ final class SessionStore {
         tickTimer = nil
         socketServer.stop()
         httpBridge.stop()
+        desktopObserver.stop()
         audio.stopBgm()
         persistStateSynchronously()
     }
@@ -462,6 +479,134 @@ final class SessionStore {
         }
     }
 
+    // MARK: - Antigravity Desktop Sync
+
+    private func handleDesktopPoll(_ output: AntigravityDesktopPollOutput) {
+        desktopSyncState = output.state
+        guard settings.antigravityDesktopSyncEnabled,
+              settings.antigravityEnabled,
+              let result = output.result else {
+            return
+        }
+
+        let localHookSessions = sessions.filter {
+            !$0.isArchived && $0.source == .antigravity && !$0.isRemote
+        }
+        var seenDesktopIds = Set<String>()
+
+        for conv in result.conversations {
+            let normConvTitle = DesktopSidebarParser.normalizeTitleForMatching(conv.title)
+            if let localMatch = localHookSessions.first(where: { local in
+                local.id == conv.sessionId ||
+                (!normConvTitle.isEmpty && DesktopSidebarParser.normalizeTitleForMatching(local.title) == normConvTitle)
+            }) {
+                desktopCanonicalTitles[localMatch.id] = conv.title
+                continue
+            }
+
+            seenDesktopIds.insert(conv.sessionId)
+            desktopCanonicalTitles[conv.sessionId] = conv.title
+
+            let existing = sessions.first(where: { $0.id == conv.sessionId })
+
+            if conv.shouldSurface {
+                desktopIdleStreakBySessionId[conv.sessionId] = 0
+
+                // Keep user-freed archived sessions archived when they are merely unread/done.
+                if let existing, existing.isArchived, conv.status == .done {
+                    continue
+                }
+
+                trackedDesktopSessionIds.insert(conv.sessionId)
+
+                let extractedTitle = TaskTitleExtractor.extract(prompt: conv.title, cwd: nil)
+                let isNewOrUnarchiving = (existing == nil || existing?.isArchived == true)
+                let statusChanged = existing?.status != conv.status
+                let desiredPending: String? = (conv.status == .waiting) ? conv.pendingCommand : existing?.pendingCommand
+                let pendingChanged = (conv.status == .waiting && desiredPending != existing?.pendingCommand)
+                let titleChanged = existing.map { !$0.isTitleCustom && $0.title != extractedTitle } ?? false
+
+                if isNewOrUnarchiving || statusChanged || pendingChanged || titleChanged {
+                    let event = HookEvent(
+                        source: .antigravity,
+                        eventName: "DesktopSync",
+                        sessionId: conv.sessionId,
+                        cwd: existing?.cwd,
+                        promptText: conv.title,
+                        pendingCommand: conv.status == .waiting ? conv.pendingCommand : nil,
+                        summary: nil,
+                        status: conv.status,
+                        timestamp: output.timestamp,
+                        shouldUpdateTitle: isNewOrUnarchiving || titleChanged,
+                        clientApp: "Antigravity",
+                        deepLinkURL: conv.deepLinkURL ?? existing?.deepLinkURL,
+                        isRemote: conv.isRemote
+                    )
+                    ingestEvent(event, ignoreEnabledToggle: false)
+                }
+            } else if trackedDesktopSessionIds.contains(conv.sessionId),
+                      let existing,
+                      !existing.isArchived,
+                      (existing.status == .running || existing.status == .waiting) {
+                let streak = desktopIdleStreakBySessionId[conv.sessionId, default: 0] + 1
+                if streak >= 2 {
+                    desktopIdleStreakBySessionId.removeValue(forKey: conv.sessionId)
+                    let event = HookEvent(
+                        source: .antigravity,
+                        eventName: "DesktopSync",
+                        sessionId: conv.sessionId,
+                        cwd: existing.cwd,
+                        promptText: nil,
+                        pendingCommand: nil,
+                        summary: nil,
+                        status: .done,
+                        timestamp: output.timestamp,
+                        shouldUpdateTitle: false,
+                        clientApp: "Antigravity",
+                        deepLinkURL: conv.deepLinkURL ?? existing.deepLinkURL,
+                        isRemote: existing.isRemote
+                    )
+                    ingestEvent(event, ignoreEnabledToggle: false)
+                } else {
+                    desktopIdleStreakBySessionId[conv.sessionId] = streak
+                }
+            }
+        }
+
+        if result.sidebarNodeCount > 0 {
+            for trackedId in trackedDesktopSessionIds where !seenDesktopIds.contains(trackedId) {
+                guard let existing = sessions.first(where: { $0.id == trackedId }),
+                      !existing.isArchived,
+                      (existing.status == .running || existing.status == .waiting) else {
+                    desktopIdleStreakBySessionId.removeValue(forKey: trackedId)
+                    continue
+                }
+                let streak = desktopIdleStreakBySessionId[trackedId, default: 0] + 1
+                if streak >= 2 {
+                    desktopIdleStreakBySessionId.removeValue(forKey: trackedId)
+                    let event = HookEvent(
+                        source: .antigravity,
+                        eventName: "DesktopSync",
+                        sessionId: trackedId,
+                        cwd: existing.cwd,
+                        promptText: nil,
+                        pendingCommand: nil,
+                        summary: nil,
+                        status: .done,
+                        timestamp: output.timestamp,
+                        shouldUpdateTitle: false,
+                        clientApp: "Antigravity",
+                        deepLinkURL: existing.deepLinkURL,
+                        isRemote: existing.isRemote
+                    )
+                    ingestEvent(event, ignoreEnabledToggle: false)
+                } else {
+                    desktopIdleStreakBySessionId[trackedId] = streak
+                }
+            }
+        }
+    }
+
     // MARK: - Focus & Return Stack Actions
 
     func focusSession(_ sessionId: String) {
@@ -475,10 +620,7 @@ final class SessionStore {
             activeSessionIds: activeSelectableSessionIds()
         )
         activeFocusSessionId = sessionId
-        let outcome = focusTarget(for: session)
-        if !session.isRemote && session.source == .antigravity, case .activatedApp = outcome {
-            showToast("已切到 Antigravity（右键可复制标题 ⌘K 定位）")
-        }
+        _ = focusTarget(for: session)
         persistState()
     }
 
@@ -486,6 +628,7 @@ final class SessionStore {
         if session.isRemote,
            let url = session.deepLinkURL,
            !url.isEmpty,
+           (url.lowercased().hasPrefix("http://") || url.lowercased().hasPrefix("https://")),
            httpBridge.isExtensionRecentlyActive() {
             httpBridge.enqueueFocus(url: url)
             return WindowFocuser.focus(
@@ -494,6 +637,28 @@ final class SessionStore {
                 cwd: nil
             )
         }
+
+        if session.source == .antigravity {
+            let outcome = WindowFocuser.focus(
+                targetApp: "Antigravity",
+                source: .antigravity,
+                cwd: session.cwd
+            )
+            if settings.antigravityDesktopSyncEnabled && AntigravityDesktopObserver.isAccessibilityTrusted() {
+                let targetTitle = desktopCanonicalTitles[session.id] ?? session.title
+                desktopObserver.focusConversation(sessionId: session.id, title: targetTitle) { [weak self] matched in
+                    if matched {
+                        self?.showToast("已直达 Antigravity 对应对话")
+                    } else {
+                        self?.showToast("已切到 Antigravity（右键可复制标题 ⌘K 定位）")
+                    }
+                }
+            } else {
+                showToast("已切到 Antigravity（右键可复制标题 ⌘K 定位）")
+            }
+            return outcome
+        }
+
         return WindowFocuser.focus(session: session)
     }
 
@@ -866,10 +1031,46 @@ final class SessionStore {
     func openCodexTrustInTerminal() {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
-        pasteboard.setString("cat ~/.codex/hooks.json && codex", forType: .string)
+        pasteboard.setString("codex --no-daemon", forType: .string)
         audio.playSfx(.tack)
         WindowFocuser.focus(targetApp: "Terminal", source: .codex, cwd: nil)
-        showToast("已复制命令 · 在终端 ⌘V 回车即可查看并审批 /hooks")
+        showToast("已复制 codex --no-daemon · 在终端 ⌘V 回车后输入 /hooks 按 t 信任")
+    }
+
+    func setAntigravityDesktopSyncEnabled(_ enabled: Bool) {
+        settings.antigravityDesktopSyncEnabled = enabled
+        if enabled {
+            if !AntigravityDesktopObserver.isAccessibilityTrusted() {
+                AntigravityDesktopObserver.requestAccessibilityPermission()
+                showToast("请在系统设置中勾选 Brownie 的「辅助功能」权限")
+            } else {
+                showToast("已开启 Antigravity 桌面同步")
+            }
+            desktopObserver.start()
+        } else {
+            desktopObserver.stop()
+            desktopSyncState = .disabled
+            showToast("已暂停 Antigravity 桌面同步")
+        }
+        persistState()
+    }
+
+    func requestAccessibilityPermission() {
+        AntigravityDesktopObserver.requestAccessibilityPermission()
+        if settings.antigravityDesktopSyncEnabled {
+            desktopObserver.pollNow()
+        }
+    }
+
+    func copyAntigravityDiagnostic() {
+        desktopObserver.captureDiagnosticReport { [weak self] report in
+            guard let self else { return }
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.setString(report, forType: .string)
+            self.audio.playSfx(.tack)
+            self.showToast("已复制桌面同步诊断信息")
+        }
     }
 
     func setRemoteBridgeEnabled(_ enabled: Bool) {
