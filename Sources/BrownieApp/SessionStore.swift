@@ -1040,9 +1040,19 @@ final class SessionStore {
         persistState()
     }
 
+    func updateFloatingFrame(x: Double, y: Double, width: Double, height: Double) {
+        settings.floatingWindowX = x
+        settings.floatingWindowY = y
+        settings.floatingWindowWidth = width
+        settings.floatingWindowHeight = height
+        persistState()
+    }
+
     func clearFloatingOrigin() {
         settings.floatingWindowX = nil
         settings.floatingWindowY = nil
+        settings.floatingWindowWidth = nil
+        settings.floatingWindowHeight = nil
         persistState()
     }
 

@@ -5,15 +5,15 @@ import SwiftUI
 struct PopoverContentView: View {
     let store: SessionStore
     let onOpenQuickNote: (String?) -> Void
-    var onPreferredSizeChange: (CGSize) -> Void = { _ in }
+    var onMiniPreferredSizeChange: (CGSize) -> Void = { _ in }
+    var onPanelModeChange: () -> Void = {}
+    var onResizeHandleStart: () -> Void = {}
+    var onResizeHandleEnd: (NSRect) -> Void = { _ in }
     var onHidePanel: () -> Void = {}
     var onResetPosition: () -> Void = {}
     var makeContextMenu: (() -> NSMenu)? = nil
 
     @FocusState private var isRenameFieldFocused: Bool
-
-    private static let popoverWidth: CGFloat = 328
-    private static let maxScrollHeight: CGFloat = 460
 
     var body: some View {
         Group {
@@ -29,14 +29,12 @@ struct PopoverContentView: View {
                 .strokeBorder(Color(nsColor: .separatorColor).opacity(0.65), lineWidth: 1)
         )
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .background(
-            GeometryReader { proxy in
-                Color.clear
-                    .onChange(of: proxy.size, initial: true) { _, newSize in
-                        onPreferredSizeChange(newSize)
-                    }
-            }
-        )
+        .onChange(of: store.settings.isMiniCollapsed) { _, _ in
+            onPanelModeChange()
+        }
+        .onChange(of: store.settings.isFloatingPinned) { _, _ in
+            onPanelModeChange()
+        }
         .contextMenu {
             Button("隐藏浮窗") {
                 onHidePanel()
@@ -47,7 +45,7 @@ struct PopoverContentView: View {
             Button(store.settings.isFloatingPinned ? "取消悬浮置顶" : "开启悬浮置顶") {
                 store.toggleFloatingPinned()
             }
-            Button("重置浮窗位置") {
+            Button("重置浮窗位置与大小") {
                 onResetPosition()
             }
             Divider()
@@ -91,7 +89,7 @@ struct PopoverContentView: View {
                     ScrollView(.vertical, showsIndicators: true) {
                         SettingsView(store: store)
                     }
-                    .frame(height: Self.maxScrollHeight)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     mainBody
                 }
@@ -102,13 +100,20 @@ struct PopoverContentView: View {
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             Divider()
 
             footerBar
         }
-        .frame(width: Self.popoverWidth)
-        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(alignment: .bottomTrailing) {
+            PanelResizeHandle(
+                onResizeStart: onResizeHandleStart,
+                onResizeEnd: onResizeHandleEnd
+            )
+            .frame(width: 16, height: 16)
+        }
     }
 
     // MARK: - Mini Floating Pill
@@ -149,6 +154,14 @@ struct PopoverContentView: View {
         .padding(.horizontal, 10)
         .frame(height: 40)
         .fixedSize()
+        .background(
+            GeometryReader { proxy in
+                Color.clear
+                    .onChange(of: proxy.size, initial: true) { _, newSize in
+                        onMiniPreferredSizeChange(newSize)
+                    }
+            }
+        )
         .background(PanelDragArea(makeContextMenu: makeContextMenu))
         .contentShape(Rectangle())
         .onTapGesture(count: 2) {
@@ -477,51 +490,46 @@ struct PopoverContentView: View {
         let activeSessions = store.activeSessions
         let globalNotes = store.allNotes(for: SessionStore.globalScope)
 
-        if activeSessions.isEmpty {
-            VStack(spacing: 0) {
-                VStack(spacing: 10) {
-                    PixelSpriteView(
-                        source: .antigravity,
-                        status: nil,
-                        sleeping: true,
-                        size: 52
-                    )
-                    Text("全部放生 · 呼呼大睡中")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 34)
-
-                if !globalNotes.isEmpty {
-                    Divider()
-                    globalNotesAccordionRow(notes: globalNotes)
-                }
+        if activeSessions.isEmpty && globalNotes.isEmpty {
+            VStack(spacing: 10) {
+                PixelSpriteView(
+                    source: .antigravity,
+                    status: nil,
+                    sleeping: true,
+                    size: 52
+                )
+                Text("全部放生 · 呼呼大睡中")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(.secondary)
             }
-        } else if shouldScroll(sessions: activeSessions, globalNotes: globalNotes) {
-            ScrollView(.vertical, showsIndicators: true) {
-                sessionListStack(sessions: activeSessions, globalNotes: globalNotes)
-            }
-            .frame(height: Self.maxScrollHeight)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            sessionListStack(sessions: activeSessions, globalNotes: globalNotes)
-        }
-    }
+            ScrollView(.vertical, showsIndicators: true) {
+                if activeSessions.isEmpty {
+                    VStack(spacing: 0) {
+                        VStack(spacing: 10) {
+                            PixelSpriteView(
+                                source: .antigravity,
+                                status: nil,
+                                sleeping: true,
+                                size: 52
+                            )
+                            Text("全部放生 · 呼呼大睡中")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 34)
 
-    private func shouldScroll(sessions: [SessionRecord], globalNotes: [StickyNote]) -> Bool {
-        if sessions.count > 5 {
-            return true
-        }
-        if let expandedId = store.expandedId {
-            if expandedId == SessionStore.globalScope {
-                return globalNotes.count > 6
+                        Divider()
+                        globalNotesAccordionRow(notes: globalNotes)
+                    }
+                } else {
+                    sessionListStack(sessions: activeSessions, globalNotes: globalNotes)
+                }
             }
-            if let expanded = sessions.first(where: { $0.id == expandedId }) {
-                let detailWeight = min(expanded.diffFiles.count, 6) + store.allNotes(for: expanded.id).count
-                return sessions.count >= 4 && detailWeight > 5
-            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        return false
     }
 
     private func sessionListStack(sessions: [SessionRecord], globalNotes: [StickyNote]) -> some View {
@@ -1107,7 +1115,8 @@ struct PopoverContentView: View {
             .help("打开快速便签")
             .accessibilityLabel("打开快速便签")
         }
-        .padding(.horizontal, 14)
+        .padding(.leading, 14)
+        .padding(.trailing, 24)
         .frame(height: 36)
     }
 

@@ -484,6 +484,19 @@ final class BrownieCoreTests: XCTestCase {
         XCTAssertFalse(decodedDefaults.isMiniCollapsed)
         XCTAssertNil(decodedDefaults.floatingWindowX)
         XCTAssertNil(decodedDefaults.floatingWindowY)
+        XCTAssertNil(decodedDefaults.floatingWindowWidth)
+        XCTAssertNil(decodedDefaults.floatingWindowHeight)
+
+        let customSizeSettings = AppSettings(
+            floatingWindowX: 120,
+            floatingWindowY: 240,
+            floatingWindowWidth: 480,
+            floatingWindowHeight: 540
+        )
+        let customSizeData = try JSONEncoder().encode(customSizeSettings)
+        let decodedCustomSize = try JSONDecoder().decode(AppSettings.self, from: customSizeData)
+        XCTAssertEqual(decodedCustomSize.floatingWindowWidth, 480)
+        XCTAssertEqual(decodedCustomSize.floatingWindowHeight, 540)
 
         let note = StickyNote(scope: "global", text: "Check PR comments", createdAt: Date(timeIntervalSince1970: 1_700_000_000))
         let session = SessionRecord(

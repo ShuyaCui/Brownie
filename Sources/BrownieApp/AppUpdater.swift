@@ -329,6 +329,8 @@ final class AppUpdater {
         rm -rf "$STAGING_DIR"
         /usr/bin/codesign --force --deep --sign - "$DST_APP" 2>/dev/null || true
         /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$DST_APP" 2>/dev/null || true
+        /usr/bin/touch "$DST_APP" 2>/dev/null || true
+        /usr/bin/mdimport "$DST_APP" 2>/dev/null || true
         /usr/bin/open -n "$DST_APP"
         """
         try Data(script.utf8).write(to: scriptURL, options: .atomic)

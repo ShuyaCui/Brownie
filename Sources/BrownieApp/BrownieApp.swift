@@ -48,6 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        UserDefaults.standard.set(false, forKey: "NSQuitAlwaysKeepsWindows")
         NSApplication.shared.setActivationPolicy(.accessory)
 
         store.start()
@@ -67,6 +68,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if store.settings.isFloatingPinned {
             floatingPanelController.show(anchoredTo: statusBarController.button)
         }
+    }
+
+    func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool {
+        false
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

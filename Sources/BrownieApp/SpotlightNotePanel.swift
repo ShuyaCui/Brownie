@@ -100,6 +100,7 @@ final class SpotlightNotePanelController: NSObject, NSWindowDelegate {
         created.hasShadow = true
         created.isMovableByWindowBackground = true
         created.hidesOnDeactivate = false
+        created.isRestorable = false
         created.delegate = self
 
         let rootView = SpotlightNoteBarView(

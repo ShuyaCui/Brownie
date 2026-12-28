@@ -295,6 +295,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var isMiniCollapsed: Bool
     public var floatingWindowX: Double?
     public var floatingWindowY: Double?
+    public var floatingWindowWidth: Double?
+    public var floatingWindowHeight: Double?
     public var remoteBridgeEnabled: Bool
     public var remoteBridgePort: Int
     public var antigravityDesktopSyncEnabled: Bool
@@ -313,6 +315,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
         isMiniCollapsed: Bool = false,
         floatingWindowX: Double? = nil,
         floatingWindowY: Double? = nil,
+        floatingWindowWidth: Double? = nil,
+        floatingWindowHeight: Double? = nil,
         remoteBridgeEnabled: Bool = true,
         remoteBridgePort: Int = 47821,
         antigravityDesktopSyncEnabled: Bool = true
@@ -330,6 +334,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
         self.isMiniCollapsed = isMiniCollapsed
         self.floatingWindowX = floatingWindowX
         self.floatingWindowY = floatingWindowY
+        self.floatingWindowWidth = floatingWindowWidth
+        self.floatingWindowHeight = floatingWindowHeight
         self.remoteBridgeEnabled = remoteBridgeEnabled
         self.remoteBridgePort = remoteBridgePort
         self.antigravityDesktopSyncEnabled = antigravityDesktopSyncEnabled
@@ -349,6 +355,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
         case isMiniCollapsed
         case floatingWindowX
         case floatingWindowY
+        case floatingWindowWidth
+        case floatingWindowHeight
         case remoteBridgeEnabled
         case remoteBridgePort
         case antigravityDesktopSyncEnabled
@@ -369,6 +377,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
         self.isMiniCollapsed = try container.decodeIfPresent(Bool.self, forKey: .isMiniCollapsed) ?? false
         self.floatingWindowX = try container.decodeIfPresent(Double.self, forKey: .floatingWindowX)
         self.floatingWindowY = try container.decodeIfPresent(Double.self, forKey: .floatingWindowY)
+        self.floatingWindowWidth = try container.decodeIfPresent(Double.self, forKey: .floatingWindowWidth)
+        self.floatingWindowHeight = try container.decodeIfPresent(Double.self, forKey: .floatingWindowHeight)
         self.remoteBridgeEnabled = try container.decodeIfPresent(Bool.self, forKey: .remoteBridgeEnabled) ?? true
         self.remoteBridgePort = try container.decodeIfPresent(Int.self, forKey: .remoteBridgePort) ?? 47821
         self.antigravityDesktopSyncEnabled = try container.decodeIfPresent(Bool.self, forKey: .antigravityDesktopSyncEnabled) ?? true
