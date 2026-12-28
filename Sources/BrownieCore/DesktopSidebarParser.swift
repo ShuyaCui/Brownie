@@ -147,7 +147,9 @@ public enum DesktopSidebarParser {
 
     private static let waitingHeaders: Set<String> = [
         "needs you", "needs review", "needs approval", "waiting", "action required",
-        "需要你", "等待审批", "等待确认", "待审批", "待确认", "待处理"
+        "review required", "permission required", "approval needed",
+        "需要你", "等待审批", "等待确认", "待审批", "待确认", "待处理",
+        "待审核", "等待审核", "需要审核", "待授权", "等待授权", "需要授权", "需要审批"
     ]
 
     private static let runningHeaders: Set<String> = [
@@ -188,7 +190,9 @@ public enum DesktopSidebarParser {
 
     private static let waitingBadgePatterns = [
         "needs you", "needs review", "needs approval", "waiting", "approval required",
-        "action required", "需要你", "等待审批", "等待确认", "待审批", "待确认", "待处理"
+        "action required", "review required", "permission required", "approval needed",
+        "需要你", "等待审批", "等待确认", "待审批", "待确认", "待处理",
+        "待审核", "等待审核", "需要审核", "待授权", "等待授权", "需要授权", "需要审批"
     ]
 
     private static let runningBadgePatterns = [
@@ -206,7 +210,8 @@ public enum DesktopSidebarParser {
 
     private static let strongApprovalButtonPatterns = [
         "approve", "allow", "allow once", "allow always", "proceed", "confirm",
-        "允许", "批准", "放行", "同意"
+        "allow command", "approve & run", "run command",
+        "允许", "批准", "放行", "同意", "授权", "批准执行", "确认执行", "同意并运行"
     ]
 
     private static let denyButtonPatterns = [

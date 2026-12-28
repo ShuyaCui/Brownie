@@ -66,10 +66,20 @@ public enum HookNormalizer {
 
         let rawConversationId = firstNonEmptyString(in: json, keys: ["conversationId", "sessionId", "session_id"])
         let rootConversationId = firstNonEmptyString(in: json, keys: ["rootConversationId", "root_conversation_id"])
-        if let rawConversationId, let rootConversationId, rawConversationId != rootConversationId {
-            return nil
+        let isSubagentEvent: Bool = {
+            guard let rawConversationId, let rootConversationId else { return false }
+            return rawConversationId != rootConversationId
+        }()
+        if isSubagentEvent {
+            let toolCall = json["toolCall"] as? [String: Any]
+            let toolName = toolCall.flatMap { firstNonEmptyString(in: $0, keys: ["name"]) }
+                ?? firstNonEmptyString(in: json, keys: ["toolName", "tool_name"])
+            guard (effectiveEvent == "PreToolUse" || effectiveEvent == "PostToolUse"),
+                  toolName == "ask_question" else {
+                return nil
+            }
         }
-        let explicitSessionId = rawConversationId ?? rootConversationId
+        let explicitSessionId = isSubagentEvent ? rootConversationId : (rawConversationId ?? rootConversationId)
         let cwd = firstNonEmptyString(in: json, keys: ["cwd"])
             ?? firstNonEmptyStringInArray(in: json, key: "workspacePaths")
         let promptText = firstNonEmptyString(in: json, keys: ["lastUserInput", "prompt"])

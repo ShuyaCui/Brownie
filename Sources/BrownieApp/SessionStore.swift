@@ -116,6 +116,8 @@ final class SessionStore {
     private var isCodexSyncInFlight: Bool = false
     @ObservationIgnored
     private var codexIdleStreakBySessionId: [String: Int] = [:]
+    @ObservationIgnored
+    private var isAntigravitySyncInFlight: Bool = false
 
     private static let dayFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -282,6 +284,7 @@ final class SessionStore {
 
         refreshActiveConversationTitles(force: true)
         refreshCodexLocalSessions()
+        refreshAntigravityLocalSessions()
 
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 4_000_000_000)
@@ -605,14 +608,44 @@ final class SessionStore {
                 (!normConvTitle.isEmpty && DesktopSidebarParser.normalizeTitleForMatching(local.title) == normConvTitle)
             }) {
                 desktopCanonicalTitles[localMatch.id] = conv.title
-                if let canonicalTitle = TaskTitleExtractor.cleanConversationTitle(conv.title),
-                   let idx = sessions.firstIndex(where: { $0.id == localMatch.id }),
-                   !sessions[idx].isTitleCustom,
-                   sessions[idx].titleSource != .custom,
-                   (sessions[idx].titleSource != .canonical || sessions[idx].title != canonicalTitle) {
-                    sessions[idx].title = canonicalTitle
-                    sessions[idx].titleSource = .canonical
-                    persistState()
+                if let idx = sessions.firstIndex(where: { $0.id == localMatch.id }),
+                   !sessions[idx].isArchived,
+                   sessions[idx].status != .freeing {
+                    var didChange = false
+                    var becameWaiting = false
+
+                    if let canonicalTitle = TaskTitleExtractor.cleanConversationTitle(conv.title),
+                       !sessions[idx].isTitleCustom,
+                       sessions[idx].titleSource != .custom,
+                       (sessions[idx].titleSource != .canonical || sessions[idx].title != canonicalTitle) {
+                        sessions[idx].title = canonicalTitle
+                        sessions[idx].titleSource = .canonical
+                        didChange = true
+                    }
+
+                    if conv.status == .waiting && sessions[idx].status != .waiting {
+                        sessions[idx].status = .waiting
+                        sessions[idx].endedAt = nil
+                        sessions[idx].pendingCommand = conv.pendingCommand ?? sessions[idx].pendingCommand ?? "等待确认 / 授权"
+                        sessions[idx].lastEventAt = output.timestamp
+                        didChange = true
+                        becameWaiting = true
+                    } else if sessions[idx].status == .waiting
+                                && conv.status == .running
+                                && output.timestamp.timeIntervalSince(sessions[idx].lastEventAt) >= 4.0 {
+                        sessions[idx].status = .running
+                        sessions[idx].pendingCommand = nil
+                        sessions[idx].lastEventAt = output.timestamp
+                        didChange = true
+                    }
+
+                    if didChange {
+                        persistState()
+                    }
+                    if becameWaiting {
+                        audio.setLullabyMode(activeSessions.isEmpty)
+                        handleStatusTransition(to: .waiting, record: sessions[idx])
+                    }
                 }
                 continue
             }
@@ -1117,6 +1150,9 @@ final class SessionStore {
         }
         refreshHookStatus()
         persistState()
+        if enabled {
+            refreshAntigravityLocalSessions()
+        }
     }
 
     func setCodexEnabled(_ enabled: Bool) {
@@ -1430,6 +1466,195 @@ final class SessionStore {
         if titleRefreshTickCounter % 4 == 0 {
             refreshActiveConversationTitles(force: false)
             refreshCodexLocalSessions()
+            refreshAntigravityLocalSessions()
+        }
+    }
+
+    private func refreshAntigravityLocalSessions() {
+        guard settings.antigravityEnabled, !isAntigravitySyncInFlight else { return }
+        let nowDate = Date()
+        let trackedIds = Set(
+            sessions
+                .filter {
+                    !$0.isArchived
+                        && $0.source == .antigravity
+                        && !$0.isRemote
+                        && !$0.id.hasPrefix("demo-")
+                }
+                .map(\.id)
+        )
+        isAntigravitySyncInFlight = true
+        let resolver = titleResolver
+        Task { @MainActor [weak self] in
+            let discovered = await resolver.discoverActiveAntigravityThreads(
+                now: nowDate,
+                trackedSessionIds: trackedIds
+            )
+            guard let self else { return }
+            self.isAntigravitySyncInFlight = false
+            self.applyDiscoveredAntigravityThreads(discovered, now: Date())
+        }
+    }
+
+    private func applyDiscoveredAntigravityThreads(_ discovered: [DiscoveredAntigravityThread], now: Date) {
+        guard settings.antigravityEnabled, !discovered.isEmpty else { return }
+
+        var didChange = false
+        var lullabyDirty = false
+        var newlyWaitingSessions: [SessionRecord] = []
+        var newlyCompletedSessions: [SessionRecord] = []
+
+        for thread in discovered {
+            let activityDate = thread.updatedAt
+            let ageSinceActivity = (activityDate == .distantPast) ? .infinity : now.timeIntervalSince(activityDate)
+            let existingIndex = sessions.firstIndex(where: { $0.id == thread.sessionId })
+
+            switch thread.runtimeState {
+            case .running, .waiting:
+                antigravityIdleStreakBySessionId.removeValue(forKey: thread.sessionId)
+                let targetStatus: AgentStatus = (thread.runtimeState == .waiting) ? .waiting : .running
+                let waitingLabel = (targetStatus == .waiting) ? "等待确认 / 授权" : nil
+
+                if let idx = existingIndex {
+                    let existing = sessions[idx]
+                    if !existing.isArchived && existing.status == .freeing {
+                        continue
+                    }
+
+                    if existing.isArchived {
+                        let archivedRef = existing.endedAt ?? existing.lastEventAt
+                        guard ageSinceActivity <= 7200,
+                              activityDate > archivedRef.addingTimeInterval(1.0) else {
+                            continue
+                        }
+                        let event = HookEvent(
+                            source: .antigravity,
+                            eventName: "LocalSync",
+                            sessionId: thread.sessionId,
+                            cwd: thread.cwd ?? existing.cwd,
+                            promptText: thread.title?.source == .prompt ? thread.title?.title : nil,
+                            pendingCommand: waitingLabel,
+                            summary: nil,
+                            status: targetStatus,
+                            timestamp: now,
+                            shouldUpdateTitle: false,
+                            clientApp: "Antigravity",
+                            deepLinkURL: existing.deepLinkURL,
+                            isRemote: false,
+                            conversationTitle: thread.title?.source == .canonical ? thread.title?.title : nil
+                        )
+                        ingestEvent(event, ignoreEnabledToggle: false)
+                        continue
+                    }
+
+                    if let cwd = thread.cwd, !cwd.isEmpty, sessions[idx].cwd != cwd {
+                        sessions[idx].cwd = cwd
+                        didChange = true
+                    }
+                    if !sessions[idx].isTitleCustom,
+                       sessions[idx].titleSource != .custom,
+                       let resolved = thread.title {
+                        let shouldUpgradeCanonical = resolved.source == .canonical
+                            && (sessions[idx].titleSource != .canonical || sessions[idx].title != resolved.title)
+                        let shouldUpgradeFallback = resolved.source == .prompt
+                            && sessions[idx].titleSource == .fallback
+                            && sessions[idx].title != resolved.title
+                        if shouldUpgradeCanonical || shouldUpgradeFallback {
+                            sessions[idx].title = resolved.title
+                            sessions[idx].titleSource = resolved.source
+                            didChange = true
+                        }
+                    }
+
+                    let ageSinceLastEvent = now.timeIntervalSince(sessions[idx].lastEventAt)
+                    let currentStatus = sessions[idx].status
+                    if currentStatus == .done || currentStatus == .error || currentStatus == .ended {
+                        if ageSinceActivity < 1800
+                            && ageSinceLastEvent >= 4.0
+                            && activityDate > sessions[idx].lastEventAt.addingTimeInterval(1.0) {
+                            sessions[idx].status = targetStatus
+                            sessions[idx].endedAt = nil
+                            sessions[idx].pendingCommand = (targetStatus == .waiting) ? (sessions[idx].pendingCommand ?? waitingLabel) : nil
+                            sessions[idx].lastEventAt = now
+                            didChange = true
+                            lullabyDirty = true
+                            if targetStatus == .waiting {
+                                newlyWaitingSessions.append(sessions[idx])
+                            }
+                        }
+                    } else if currentStatus == .running && targetStatus == .waiting && ageSinceLastEvent >= 2.0 {
+                        sessions[idx].status = .waiting
+                        sessions[idx].pendingCommand = sessions[idx].pendingCommand ?? waitingLabel
+                        sessions[idx].lastEventAt = now
+                        didChange = true
+                        newlyWaitingSessions.append(sessions[idx])
+                    } else if currentStatus == .waiting && targetStatus == .running && ageSinceLastEvent >= 4.0 {
+                        sessions[idx].status = .running
+                        sessions[idx].pendingCommand = nil
+                        sessions[idx].lastEventAt = now
+                        didChange = true
+                    }
+                } else {
+                    guard ageSinceActivity <= 7200 else {
+                        continue
+                    }
+                    let event = HookEvent(
+                        source: .antigravity,
+                        eventName: "LocalSync",
+                        sessionId: thread.sessionId,
+                        cwd: thread.cwd,
+                        promptText: thread.title?.source == .prompt ? thread.title?.title : nil,
+                        pendingCommand: waitingLabel,
+                        summary: nil,
+                        status: targetStatus,
+                        timestamp: now,
+                        shouldUpdateTitle: false,
+                        clientApp: "Antigravity",
+                        deepLinkURL: nil,
+                        isRemote: false,
+                        conversationTitle: thread.title?.source == .canonical ? thread.title?.title : nil
+                    )
+                    ingestEvent(event, ignoreEnabledToggle: false)
+                }
+
+            case .idle:
+                guard let idx = existingIndex else {
+                    continue
+                }
+                let existing = sessions[idx]
+                guard !existing.isArchived && (existing.status == .running || existing.status == .waiting) else {
+                    antigravityIdleStreakBySessionId.removeValue(forKey: thread.sessionId)
+                    continue
+                }
+                guard now.timeIntervalSince(existing.lastEventAt) >= 4.0 else {
+                    continue
+                }
+                let streak = antigravityIdleStreakBySessionId[thread.sessionId, default: 0] + 1
+                if streak >= 2 {
+                    antigravityIdleStreakBySessionId.removeValue(forKey: thread.sessionId)
+                    sessions[idx].status = .done
+                    sessions[idx].endedAt = now
+                    sessions[idx].pendingCommand = nil
+                    didChange = true
+                    lullabyDirty = true
+                    newlyCompletedSessions.append(sessions[idx])
+                } else {
+                    antigravityIdleStreakBySessionId[thread.sessionId] = streak
+                }
+            }
+        }
+
+        if didChange {
+            persistState()
+        }
+        if lullabyDirty {
+            audio.setLullabyMode(activeSessions.isEmpty)
+        }
+        for waiting in newlyWaitingSessions {
+            handleStatusTransition(to: .waiting, record: waiting)
+        }
+        for completed in newlyCompletedSessions {
+            handleStatusTransition(to: .done, record: completed)
         }
     }
 
@@ -1660,7 +1885,7 @@ final class SessionStore {
             }
             let needsTitle = !record.isTitleCustom && record.titleSource != .custom
             let needsRuntimeCheck = record.source == .antigravity
-                && (record.status == .running || record.status == .done)
+                && (record.status == .running || record.status == .waiting || record.status == .done)
             guard needsTitle || needsRuntimeCheck else {
                 continue
             }
@@ -1695,6 +1920,7 @@ final class SessionStore {
         let nowDate = Date()
         var didChange = false
         var lullabyDirty = false
+        var newlyWaitingSessions: [SessionRecord] = []
         var newlyCompletedSessions: [SessionRecord] = []
 
         for index in sessions.indices {
@@ -1729,18 +1955,34 @@ final class SessionStore {
                 }
 
                 switch runtimeState {
+                case .waiting:
+                    antigravityIdleStreakBySessionId.removeValue(forKey: record.id)
+                    if record.status != .waiting {
+                        if record.status == .done && ageSinceLastEvent >= 1800 {
+                            continue
+                        }
+                        sessions[index].status = .waiting
+                        sessions[index].endedAt = nil
+                        sessions[index].pendingCommand = sessions[index].pendingCommand ?? "等待确认 / 授权"
+                        sessions[index].lastEventAt = nowDate
+                        didChange = true
+                        lullabyDirty = true
+                        newlyWaitingSessions.append(sessions[index])
+                    }
+
                 case .running:
                     antigravityIdleStreakBySessionId.removeValue(forKey: record.id)
-                    if record.status == .done && ageSinceLastEvent < 1800 {
+                    if (record.status == .done && ageSinceLastEvent < 1800) || record.status == .waiting {
                         sessions[index].status = .running
                         sessions[index].endedAt = nil
                         sessions[index].pendingCommand = nil
+                        sessions[index].lastEventAt = nowDate
                         didChange = true
                         lullabyDirty = true
                     }
 
                 case .idle:
-                    if record.status == .running {
+                    if record.status == .running || record.status == .waiting {
                         let streak = antigravityIdleStreakBySessionId[record.id, default: 0] + 1
                         if streak >= 2 {
                             antigravityIdleStreakBySessionId.removeValue(forKey: record.id)
@@ -1765,6 +2007,9 @@ final class SessionStore {
         }
         if lullabyDirty {
             audio.setLullabyMode(activeSessions.isEmpty)
+        }
+        for waiting in newlyWaitingSessions {
+            handleStatusTransition(to: .waiting, record: waiting)
         }
         for completed in newlyCompletedSessions {
             handleStatusTransition(to: .done, record: completed)

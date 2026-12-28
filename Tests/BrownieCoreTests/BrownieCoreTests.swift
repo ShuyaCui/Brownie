@@ -1276,6 +1276,22 @@ final class BrownieCoreTests: XCTestCase {
         """.utf8)
         XCTAssertNil(HookNormalizer.normalize(source: .antigravity, eventName: "Stop", stdinData: subagentPayload))
 
+        let subagentAskPayload = Data("""
+        {
+          "conversationId": "sub-123",
+          "rootConversationId": "root-456",
+          "hookEventName": "PreToolUse",
+          "toolCall": {
+            "name": "ask_question",
+            "args": { "question": "Proceed with deployment?" }
+          }
+        }
+        """.utf8)
+        let subagentAskEvent = try XCTUnwrap(HookNormalizer.normalize(source: .antigravity, eventName: "PreToolUse", stdinData: subagentAskPayload))
+        XCTAssertEqual(subagentAskEvent.sessionId, "root-456")
+        XCTAssertEqual(subagentAskEvent.status, .waiting)
+        XCTAssertEqual(subagentAskEvent.pendingCommand, "Proceed with deployment?")
+
         let rootPayload = Data("""
         {
           "conversationId": "root-456",
@@ -1519,6 +1535,68 @@ final class BrownieCoreTests: XCTestCase {
         XCTAssertEqual(omittedIdle?.status, .done)
     }
 
+    func testAntigravityTimestampAndWorkspaceParsing() {
+        let ts1 = ConversationTitleResolver.parseAntigravityTimestamp("2026-12-28 08:37:18.560081+00:00")
+        XCTAssertNotNil(ts1)
+        let ts2 = ConversationTitleResolver.parseAntigravityTimestamp("2026-12-28 08:36:43.93018+00:00")
+        XCTAssertNotNil(ts2)
+        if let ts1, let ts2 {
+            XCTAssertGreaterThan(ts1, ts2)
+        }
+
+        XCTAssertEqual(
+            ConversationTitleResolver.parseAntigravityWorkspaceCwd(#"["file:///Users/suya/Projects/evaluation-platform"]"#),
+            "/Users/suya/Projects/evaluation-platform"
+        )
+        XCTAssertNil(ConversationTitleResolver.parseAntigravityWorkspaceCwd("[]"))
+
+        // Waiting must beat not_fully_idle and RUNNING.
+        XCTAssertEqual(
+            ConversationTitleResolver.classifyAntigravityStatus(
+                statusText: "CASCADE_RUN_STATUS_WAITING_FOR_USER",
+                notFullyIdle: true,
+                killed: false
+            ),
+            .waiting
+        )
+        XCTAssertEqual(
+            ConversationTitleResolver.classifyAntigravityStatus(
+                statusText: "CASCADE_RUN_STATUS_IDLE",
+                notFullyIdle: true,
+                killed: false
+            ),
+            .running
+        )
+        XCTAssertEqual(
+            ConversationTitleResolver.classifyAntigravityStatus(
+                statusText: "CASCADE_RUN_STATUS_WAITING_FOR_USER",
+                notFullyIdle: true,
+                killed: true
+            ),
+            .idle
+        )
+    }
+
+    func testDesktopSidebarParserChineseApprovalLabels() throws {
+        let nodes = [
+            AXNodeSnapshot(index: 0, parentIndex: nil, depth: 0, role: "AXWindow", frame: AXRect(x: 0, y: 0, width: 1200, height: 800)),
+            AXNodeSnapshot(index: 1, parentIndex: 0, depth: 1, role: "AXGroup", frame: AXRect(x: 0, y: 0, width: 280, height: 800)),
+            AXNodeSnapshot(index: 2, parentIndex: 1, depth: 2, role: "AXStaticText", title: "待审核", frame: AXRect(x: 12, y: 60, width: 120, height: 20)),
+            AXNodeSnapshot(index: 3, parentIndex: 1, depth: 2, role: "AXButton", title: "部署检查脚本", frame: AXRect(x: 12, y: 92, width: 220, height: 34), isPressActionable: true),
+            AXNodeSnapshot(index: 4, parentIndex: 0, depth: 1, role: "AXGroup", frame: AXRect(x: 280, y: 0, width: 920, height: 800)),
+            AXNodeSnapshot(index: 5, parentIndex: 4, depth: 2, role: "AXButton", title: "授权", frame: AXRect(x: 420, y: 700, width: 80, height: 28), isPressActionable: true),
+            AXNodeSnapshot(index: 6, parentIndex: 4, depth: 2, role: "AXButton", title: "拒绝", frame: AXRect(x: 520, y: 700, width: 80, height: 28), isPressActionable: true)
+        ]
+        let parsed = DesktopSidebarParser.parse(
+            windowFrame: AXRect(x: 0, y: 0, width: 1200, height: 800),
+            windowTitle: "Antigravity",
+            nodes: nodes
+        )
+        let conv = try XCTUnwrap(parsed.conversations.first(where: { $0.title == "部署检查脚本" }))
+        XCTAssertEqual(conv.status, .waiting)
+        XCTAssertEqual(parsed.activePaneStatus, .waiting)
+    }
+
     #if canImport(SQLite3)
     func testAntigravityRuntimeStateSQLiteQueries() async throws {
         let fm = FileManager.default
@@ -1528,40 +1606,75 @@ final class BrownieCoreTests: XCTestCase {
         let agDir = tempHome.appendingPathComponent(".gemini/antigravity", isDirectory: true)
         try fm.createDirectory(at: agDir, withIntermediateDirectories: true)
 
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let now = Date()
+        let nowText = iso.string(from: now).replacingOccurrences(of: "T", with: " ").replacingOccurrences(of: "Z", with: "+00:00")
+        let oldText = iso.string(from: now.addingTimeInterval(-10_800)).replacingOccurrences(of: "T", with: " ").replacingOccurrences(of: "Z", with: "+00:00")
+
         let modernDB = agDir.appendingPathComponent("conversation_summaries.db")
         try executeSQL(at: modernDB, statements: [
-            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, status TEXT, not_fully_idle INTEGER, killed INTEGER);",
-            "INSERT INTO conversation_summaries VALUES ('bg-cospan', 'Cospan Review', 'CASCADE_RUN_STATUS_IDLE', 1, 0);",
-            "INSERT INTO conversation_summaries VALUES ('active-run', 'Active Run', 'CASCADE_RUN_STATUS_RUNNING', 0, 0);",
-            "INSERT INTO conversation_summaries VALUES ('truly-idle', 'Truly Idle', 'CASCADE_RUN_STATUS_IDLE', 0, 0);",
-            "INSERT INTO conversation_summaries VALUES ('killed-task', 'Killed Task', 'CASCADE_RUN_STATUS_RUNNING', 1, 1);",
-            "INSERT INTO conversation_summaries VALUES ('waiting-user', 'Waiting User', 'CASCADE_RUN_STATUS_WAITING_FOR_USER', 0, 0);"
+            """
+            CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                preview TEXT,
+                last_modified_time TEXT,
+                workspace_uris TEXT,
+                status TEXT,
+                parent_conversation_id TEXT,
+                nesting_depth INTEGER,
+                not_fully_idle INTEGER,
+                killed INTEGER
+            );
+            """,
+            "INSERT INTO conversation_summaries VALUES ('bg-cospan', 'Cospan Review', '', '\(nowText)', '[\"file:///Users/suya/Projects/eval\"]', 'CASCADE_RUN_STATUS_IDLE', '', 0, 1, 0);",
+            "INSERT INTO conversation_summaries VALUES ('active-run', 'Active Run', '', '\(nowText)', '[]', 'CASCADE_RUN_STATUS_RUNNING', '', 0, 0, 0);",
+            "INSERT INTO conversation_summaries VALUES ('truly-idle', 'Truly Idle', '', '\(nowText)', '[]', 'CASCADE_RUN_STATUS_IDLE', '', 0, 0, 0);",
+            "INSERT INTO conversation_summaries VALUES ('killed-task', 'Killed Task', '', '\(nowText)', '[]', 'CASCADE_RUN_STATUS_RUNNING', '', 0, 1, 1);",
+            "INSERT INTO conversation_summaries VALUES ('waiting-user', 'Waiting User', '', '\(nowText)', '[\"file:///Users/suya/Projects/app\"]', 'CASCADE_RUN_STATUS_WAITING_FOR_USER', '', 0, 0, 0);",
+            "INSERT INTO conversation_summaries VALUES ('waiting-not-idle', 'Waiting Not Idle', '', '\(nowText)', '[]', 'CASCADE_RUN_STATUS_WAITING_FOR_USER', '', 0, 1, 0);",
+            "INSERT INTO conversation_summaries VALUES ('stale-run', 'Stale Run', '', '\(oldText)', '[]', 'CASCADE_RUN_STATUS_RUNNING', '', 0, 0, 0);",
+            "INSERT INTO conversation_summaries VALUES ('root-with-child-run', 'Muse Video', '', '\(oldText)', '[\"file:///Users/suya/Projects/eval\"]', 'CASCADE_RUN_STATUS_IDLE', '', 0, 0, 0);",
+            "INSERT INTO conversation_summaries VALUES ('child-run', '', '', '\(nowText)', '[]', 'CASCADE_RUN_STATUS_RUNNING', 'root-with-child-run', 1, 0, 0);",
+            "INSERT INTO conversation_summaries VALUES ('root-with-child-wait', 'Parent Wait', '', '\(nowText)', '[]', 'CASCADE_RUN_STATUS_IDLE', '', 0, 0, 0);",
+            "INSERT INTO conversation_summaries VALUES ('child-wait', '', '', '\(nowText)', '[]', 'CASCADE_RUN_STATUS_WAITING_FOR_USER', 'root-with-child-wait', 1, 0, 0);",
+            "INSERT INTO conversation_summaries VALUES ('root-with-killed-child', 'Parent Killed Child', '', '\(nowText)', '[]', 'CASCADE_RUN_STATUS_IDLE', '', 0, 0, 0);",
+            "INSERT INTO conversation_summaries VALUES ('child-killed', '', '', '\(nowText)', '[]', 'CASCADE_RUN_STATUS_RUNNING', 'root-with-killed-child', 1, 0, 1);"
         ])
 
-        XCTAssertEqual(
-            ConversationTitleResolver.queryAntigravityRuntimeState(at: modernDB, conversationId: "bg-cospan"),
-            .running
-        )
-        XCTAssertEqual(
-            ConversationTitleResolver.queryAntigravityRuntimeState(at: modernDB, conversationId: "active-run"),
-            .running
-        )
-        XCTAssertEqual(
-            ConversationTitleResolver.queryAntigravityRuntimeState(at: modernDB, conversationId: "truly-idle"),
-            .idle
-        )
-        XCTAssertEqual(
-            ConversationTitleResolver.queryAntigravityRuntimeState(at: modernDB, conversationId: "killed-task"),
-            .idle
-        )
-        XCTAssertNil(
-            ConversationTitleResolver.queryAntigravityRuntimeState(at: modernDB, conversationId: "waiting-user")
-        )
+        XCTAssertEqual(ConversationTitleResolver.queryAntigravityRuntimeState(at: modernDB, conversationId: "bg-cospan"), .running)
+        XCTAssertEqual(ConversationTitleResolver.queryAntigravityRuntimeState(at: modernDB, conversationId: "active-run"), .running)
+        XCTAssertEqual(ConversationTitleResolver.queryAntigravityRuntimeState(at: modernDB, conversationId: "truly-idle"), .idle)
+        XCTAssertEqual(ConversationTitleResolver.queryAntigravityRuntimeState(at: modernDB, conversationId: "killed-task"), .idle)
+        XCTAssertEqual(ConversationTitleResolver.queryAntigravityRuntimeState(at: modernDB, conversationId: "waiting-user"), .waiting)
+        XCTAssertEqual(ConversationTitleResolver.queryAntigravityRuntimeState(at: modernDB, conversationId: "waiting-not-idle"), .waiting)
+        XCTAssertEqual(ConversationTitleResolver.queryAntigravityRuntimeState(at: modernDB, conversationId: "root-with-child-run"), .running)
+        XCTAssertEqual(ConversationTitleResolver.queryAntigravityRuntimeState(at: modernDB, conversationId: "root-with-child-wait"), .waiting)
+        XCTAssertEqual(ConversationTitleResolver.queryAntigravityRuntimeState(at: modernDB, conversationId: "root-with-killed-child"), .idle)
 
         let resolver = ConversationTitleResolver(homeDirectory: tempHome, environment: [:])
         let meta = await resolver.resolveMetadata(TitleLookupRequest(sessionId: "bg-cospan", source: .antigravity))
         XCTAssertEqual(meta.title, ResolvedConversationTitle(title: "Cospan Review", source: .canonical))
         XCTAssertEqual(meta.antigravityRuntimeState, .running)
+
+        let discovered = await resolver.discoverActiveAntigravityThreads(now: now, trackedSessionIds: ["truly-idle"])
+        let ids = Set(discovered.map(\.sessionId))
+        XCTAssertEqual(ids, Set(["bg-cospan", "active-run", "truly-idle", "waiting-user", "waiting-not-idle", "root-with-child-run", "root-with-child-wait"]))
+        XCTAssertFalse(ids.contains("child-run"))
+        XCTAssertFalse(ids.contains("child-wait"))
+        XCTAssertFalse(ids.contains("stale-run"))
+
+        let parentRun = try XCTUnwrap(discovered.first(where: { $0.sessionId == "root-with-child-run" }))
+        XCTAssertEqual(parentRun.runtimeState, .running)
+        XCTAssertEqual(parentRun.cwd, "/Users/suya/Projects/eval")
+
+        let parentWait = try XCTUnwrap(discovered.first(where: { $0.sessionId == "root-with-child-wait" }))
+        XCTAssertEqual(parentWait.runtimeState, .waiting)
+
+        let waitingUser = try XCTUnwrap(discovered.first(where: { $0.sessionId == "waiting-user" }))
+        XCTAssertEqual(waitingUser.runtimeState, .waiting)
+        XCTAssertEqual(waitingUser.cwd, "/Users/suya/Projects/app")
 
         // Legacy schema without status/not_fully_idle/killed returns nil runtimeState while still resolving title.
         let legacyDB = tempHome.appendingPathComponent("legacy_summaries.db")
@@ -1569,13 +1682,8 @@ final class BrownieCoreTests: XCTestCase {
             "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT);",
             "INSERT INTO conversation_summaries VALUES ('legacy-id', 'Legacy Conversation');"
         ])
-        XCTAssertNil(
-            ConversationTitleResolver.queryAntigravityRuntimeState(at: legacyDB, conversationId: "legacy-id")
-        )
-        XCTAssertEqual(
-            ConversationTitleResolver.queryAntigravitySummariesDatabase(at: legacyDB, conversationId: "legacy-id"),
-            "Legacy Conversation"
-        )
+        XCTAssertNil(ConversationTitleResolver.queryAntigravityRuntimeState(at: legacyDB, conversationId: "legacy-id"))
+        XCTAssertEqual(ConversationTitleResolver.queryAntigravitySummariesDatabase(at: legacyDB, conversationId: "legacy-id"), "Legacy Conversation")
     }
     #endif
 

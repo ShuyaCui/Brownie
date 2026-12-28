@@ -27,7 +27,30 @@ public struct ResolvedConversationTitle: Sendable, Equatable {
 
 public enum AntigravityRuntimeState: String, Sendable, Equatable {
     case running
+    case waiting
     case idle
+}
+
+public struct DiscoveredAntigravityThread: Sendable, Equatable {
+    public let sessionId: String
+    public let title: ResolvedConversationTitle?
+    public let cwd: String?
+    public let updatedAt: Date
+    public let runtimeState: AntigravityRuntimeState
+
+    public init(
+        sessionId: String,
+        title: ResolvedConversationTitle? = nil,
+        cwd: String? = nil,
+        updatedAt: Date,
+        runtimeState: AntigravityRuntimeState
+    ) {
+        self.sessionId = sessionId
+        self.title = title
+        self.cwd = cwd
+        self.updatedAt = updatedAt
+        self.runtimeState = runtimeState
+    }
 }
 
 public struct ResolvedConversationMetadata: Sendable, Equatable {
@@ -221,6 +244,96 @@ public actor ConversationTitleResolver {
             }
         }
         return results
+    }
+
+    public func discoverActiveAntigravityThreads(
+        now: Date = Date(),
+        trackedSessionIds: Set<String> = [],
+        maxDiscoveryAge: TimeInterval = 7200,
+        limit: Int = 30
+    ) -> [DiscoveredAntigravityThread] {
+        #if canImport(SQLite3)
+        let dataDirs = Self.resolveAntigravityDataDirs(
+            environment: environment,
+            homeDirectory: homeDirectory
+        )
+
+        var bestById: [String: (thread: DiscoveredAntigravityThread, dataDir: URL)] = [:]
+
+        func stateRank(_ state: AntigravityRuntimeState) -> Int {
+            switch state {
+            case .waiting: return 3
+            case .running: return 2
+            case .idle: return 1
+            }
+        }
+
+        for dir in dataDirs {
+            let dbURL = dir.appendingPathComponent("conversation_summaries.db")
+            guard FileManager.default.fileExists(atPath: dbURL.path) else {
+                continue
+            }
+            let threads = Self.queryRecentAntigravityThreads(
+                at: dbURL,
+                trackedSessionIds: trackedSessionIds,
+                limit: limit
+            )
+            for thread in threads {
+                if let existing = bestById[thread.sessionId] {
+                    let newRank = stateRank(thread.runtimeState)
+                    let oldRank = stateRank(existing.thread.runtimeState)
+                    if newRank > oldRank || (newRank == oldRank && thread.updatedAt > existing.thread.updatedAt) {
+                        bestById[thread.sessionId] = (thread, dir)
+                    }
+                } else {
+                    bestById[thread.sessionId] = (thread, dir)
+                }
+            }
+        }
+
+        var results: [DiscoveredAntigravityThread] = []
+        results.reserveCapacity(bestById.count)
+
+        for entry in bestById.values {
+            var thread = entry.thread
+            let isTracked = trackedSessionIds.contains(thread.sessionId)
+            if !isTracked && thread.updatedAt != .distantPast && now.timeIntervalSince(thread.updatedAt) > maxDiscoveryAge {
+                continue
+            }
+            if thread.runtimeState == .idle && !isTracked {
+                continue
+            }
+
+            if Self.isSafeSinglePathComponent(thread.sessionId) {
+                let pbtxtURL = entry.dataDir
+                    .appendingPathComponent("annotations", isDirectory: true)
+                    .appendingPathComponent("\(thread.sessionId).pbtxt")
+                if let data = try? Data(contentsOf: pbtxtURL),
+                   let content = String(data: data, encoding: .utf8),
+                   let pbtxtTitle = Self.parsePbtxtTitle(from: content) {
+                    thread = DiscoveredAntigravityThread(
+                        sessionId: thread.sessionId,
+                        title: ResolvedConversationTitle(title: pbtxtTitle, source: .canonical),
+                        cwd: thread.cwd,
+                        updatedAt: thread.updatedAt,
+                        runtimeState: thread.runtimeState
+                    )
+                }
+            }
+
+            results.append(thread)
+        }
+
+        results.sort { lhs, rhs in
+            if lhs.updatedAt != rhs.updatedAt {
+                return lhs.updatedAt > rhs.updatedAt
+            }
+            return lhs.sessionId < rhs.sessionId
+        }
+        return results
+        #else
+        return []
+        #endif
     }
 
     public func discoverActiveCodexThreads(
@@ -1504,6 +1617,110 @@ public actor ConversationTitleResolver {
         return nil
     }
 
+    // MARK: - Antigravity Metadata Helpers (Cross-Platform)
+
+    public static func parseAntigravityTimestamp(_ raw: String?) -> Date? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+
+        if let epoch = Double(trimmed), epoch > 0 {
+            let seconds = epoch > 1_000_000_000_000 ? epoch / 1000.0 : epoch
+            return Date(timeIntervalSince1970: seconds)
+        }
+
+        var normalized = trimmed
+        if let spaceIdx = normalized.firstIndex(of: " ") {
+            normalized.replaceSubrange(spaceIdx...spaceIdx, with: "T")
+        }
+        // Expand "+00" / "-08" offsets to "+00:00" / "-08:00".
+        if normalized.count >= 3 {
+            let tail3 = normalized.suffix(3)
+            let first = tail3[tail3.startIndex]
+            let digits = tail3.dropFirst()
+            if (first == "+" || first == "-"),
+               digits.allSatisfy({ $0.isASCII && $0.isNumber }) {
+                normalized.append(":00")
+            }
+        }
+
+        let fracFormatter = ISO8601DateFormatter()
+        fracFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = fracFormatter.date(from: normalized) {
+            return date
+        }
+
+        let baseFormatter = ISO8601DateFormatter()
+        baseFormatter.formatOptions = [.withInternetDateTime]
+        if let date = baseFormatter.date(from: normalized) {
+            return date
+        }
+
+        // If fractional seconds have more than 3 digits and a platform parser is strict, trim fractional precision to milliseconds.
+        if let dotIdx = normalized.firstIndex(of: ".") {
+            let afterDot = normalized[normalized.index(after: dotIdx)...]
+            if let tzIdx = afterDot.firstIndex(where: { $0 == "+" || $0 == "-" || $0 == "Z" || $0 == "z" }) {
+                let frac = afterDot[..<tzIdx]
+                if frac.count > 3 && frac.allSatisfy({ $0.isASCII && $0.isNumber }) {
+                    let trimmedFrac = frac.prefix(3)
+                    let shortened = String(normalized[...dotIdx]) + trimmedFrac + normalized[tzIdx...]
+                    if let date = fracFormatter.date(from: shortened) {
+                        return date
+                    }
+                }
+            }
+        }
+
+        return nil
+    }
+
+    public static func parseAntigravityWorkspaceCwd(_ rawWorkspaceURIs: String?) -> String? {
+        guard let trimmed = rawWorkspaceURIs?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              let data = trimmed.data(using: .utf8),
+              let items = (try? JSONSerialization.jsonObject(with: data)) as? [Any] else {
+            return nil
+        }
+
+        for item in items {
+            guard let rawURI = (item as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawURI.isEmpty else {
+                continue
+            }
+            if let url = URL(string: rawURI), url.isFileURL {
+                let path = url.path.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !path.isEmpty {
+                    return path
+                }
+            } else if rawURI.hasPrefix("/") {
+                return rawURI
+            }
+        }
+        return nil
+    }
+
+    public static func classifyAntigravityStatus(
+        statusText: String?,
+        notFullyIdle: Bool,
+        killed: Bool
+    ) -> AntigravityRuntimeState? {
+        if killed {
+            return .idle
+        }
+        let upper = (statusText ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if upper.contains("WAITING") || upper.contains("APPROVAL") || upper.contains("INPUT") {
+            return .waiting
+        }
+        if upper.contains("RUNNING") || notFullyIdle {
+            return .running
+        }
+        if upper == "CASCADE_RUN_STATUS_IDLE" && !notFullyIdle {
+            return .idle
+        }
+        return nil
+    }
+
     // MARK: - Read-Only SQLite Helpers
 
     #if canImport(SQLite3)
@@ -1846,8 +2063,17 @@ public actor ConversationTitleResolver {
         }
         defer { sqlite3_close(db) }
 
+        let available = tableColumns(in: db, table: "conversation_summaries")
+        guard available.contains("conversation_id"), available.contains("status") else {
+            return nil
+        }
+
+        let desired = ["status", "not_fully_idle", "killed"]
+        let selected = desired.filter { available.contains($0) }
+        let idxByCol = Dictionary(uniqueKeysWithValues: selected.enumerated().map { ($0.element, Int32($0.offset)) })
+        let sql = "SELECT \(selected.joined(separator: ", ")) FROM conversation_summaries WHERE conversation_id = ? LIMIT 1;"
+
         var stmt: OpaquePointer?
-        let sql = "SELECT status, not_fully_idle, killed FROM conversation_summaries WHERE conversation_id = ? LIMIT 1;"
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let prepared = stmt else {
             if let stmt { sqlite3_finalize(stmt) }
             return nil
@@ -1859,20 +2085,253 @@ public actor ConversationTitleResolver {
             return nil
         }
 
-        let statusText = columnString(prepared, index: 0)?.uppercased() ?? ""
-        let notFullyIdle = sqlite3_column_int(prepared, 1)
-        let killed = sqlite3_column_int(prepared, 2)
+        let statusText = idxByCol["status"].flatMap { columnString(prepared, index: $0) }
+        let notFullyIdle = idxByCol["not_fully_idle"].map { sqlite3_column_int(prepared, $0) != 0 } ?? false
+        let killed = idxByCol["killed"].map { sqlite3_column_int(prepared, $0) != 0 } ?? false
 
-        if killed != 0 {
+        let ownState = classifyAntigravityStatus(
+            statusText: statusText,
+            notFullyIdle: notFullyIdle,
+            killed: killed
+        )
+        if killed {
             return .idle
         }
-        if statusText.contains("RUNNING") || notFullyIdle != 0 {
-            return .running
+        if ownState == .waiting {
+            return .waiting
         }
-        if statusText == "CASCADE_RUN_STATUS_IDLE" && notFullyIdle == 0 {
+
+        if available.contains("parent_conversation_id") {
+            let childSQL = "SELECT \(selected.joined(separator: ", ")) FROM conversation_summaries WHERE parent_conversation_id = ?;"
+            var childStmt: OpaquePointer?
+            var hasRunningChild = false
+            if sqlite3_prepare_v2(db, childSQL, -1, &childStmt, nil) == SQLITE_OK, let childPrepared = childStmt {
+                defer { sqlite3_finalize(childPrepared) }
+                sqlite3_bind_text(childPrepared, 1, conversationId, -1, sqliteTransient)
+                while sqlite3_step(childPrepared) == SQLITE_ROW {
+                    let cKilled = idxByCol["killed"].map { sqlite3_column_int(childPrepared, $0) != 0 } ?? false
+                    if cKilled {
+                        continue
+                    }
+                    let cStatus = idxByCol["status"].flatMap { columnString(childPrepared, index: $0) }
+                    let cNotFullyIdle = idxByCol["not_fully_idle"].map { sqlite3_column_int(childPrepared, $0) != 0 } ?? false
+                    if let cState = classifyAntigravityStatus(
+                        statusText: cStatus,
+                        notFullyIdle: cNotFullyIdle,
+                        killed: false
+                    ) {
+                        if cState == .waiting {
+                            return .waiting
+                        }
+                        if cState == .running {
+                            hasRunningChild = true
+                        }
+                    }
+                }
+            } else if let childStmt {
+                sqlite3_finalize(childStmt)
+            }
+            if hasRunningChild {
+                return .running
+            }
+        }
+
+        return ownState
+    }
+
+    public static func queryRecentAntigravityThreads(
+        at dbURL: URL,
+        trackedSessionIds: Set<String> = [],
+        limit: Int = 30
+    ) -> [DiscoveredAntigravityThread] {
+        guard let db = openReadOnlySQLite(at: dbURL) else {
+            return []
+        }
+        defer { sqlite3_close(db) }
+
+        let available = tableColumns(in: db, table: "conversation_summaries")
+        guard available.contains("conversation_id"), available.contains("status") else {
+            return []
+        }
+
+        func mergeState(_ lhs: AntigravityRuntimeState?, _ rhs: AntigravityRuntimeState?) -> AntigravityRuntimeState? {
+            guard let lhs else { return rhs }
+            guard let rhs else { return lhs }
+            if lhs == .waiting || rhs == .waiting { return .waiting }
+            if lhs == .running || rhs == .running { return .running }
             return .idle
         }
-        return nil
+
+        // Step 1: Aggregate active child subagents by parent_conversation_id.
+        var childAggregate: [String: (state: AntigravityRuntimeState, latestModDate: Date)] = [:]
+        if available.contains("parent_conversation_id") {
+            let childDesired = ["parent_conversation_id", "status", "not_fully_idle", "killed", "last_modified_time"]
+            let childSelected = childDesired.filter { available.contains($0) }
+            let cIdx = Dictionary(uniqueKeysWithValues: childSelected.enumerated().map { ($0.element, Int32($0.offset)) })
+            var conditions = ["COALESCE(parent_conversation_id, '') != ''"]
+            if available.contains("killed") {
+                conditions.append("COALESCE(killed, 0) = 0")
+            }
+            if available.contains("not_fully_idle") {
+                conditions.append("(status != 'CASCADE_RUN_STATUS_IDLE' OR COALESCE(not_fully_idle, 0) != 0)")
+            } else {
+                conditions.append("status != 'CASCADE_RUN_STATUS_IDLE'")
+            }
+            let childSQL = "SELECT \(childSelected.joined(separator: ", ")) FROM conversation_summaries WHERE \(conditions.joined(separator: " AND "));"
+            var childStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, childSQL, -1, &childStmt, nil) == SQLITE_OK, let prepared = childStmt {
+                defer { sqlite3_finalize(prepared) }
+                while sqlite3_step(prepared) == SQLITE_ROW {
+                    guard let parentIdx = cIdx["parent_conversation_id"],
+                          let parentId = columnString(prepared, index: parentIdx) else {
+                        continue
+                    }
+                    let cKilled = cIdx["killed"].map { sqlite3_column_int(prepared, $0) != 0 } ?? false
+                    if cKilled { continue }
+                    let cStatus = cIdx["status"].flatMap { columnString(prepared, index: $0) }
+                    let cNotFullyIdle = cIdx["not_fully_idle"].map { sqlite3_column_int(prepared, $0) != 0 } ?? false
+                    guard let state = classifyAntigravityStatus(statusText: cStatus, notFullyIdle: cNotFullyIdle, killed: false),
+                          state == .waiting || state == .running else {
+                        continue
+                    }
+                    let modDate = cIdx["last_modified_time"].flatMap { parseAntigravityTimestamp(columnString(prepared, index: $0)) } ?? .distantPast
+                    if let existing = childAggregate[parentId] {
+                        let merged = mergeState(existing.state, state) ?? state
+                        childAggregate[parentId] = (merged, max(existing.latestModDate, modDate))
+                    } else {
+                        childAggregate[parentId] = (state, modDate)
+                    }
+                }
+            } else if let childStmt {
+                sqlite3_finalize(childStmt)
+            }
+        }
+
+        // Step 2: Query root conversations (plus any explicitly tracked session IDs).
+        let desired = [
+            "conversation_id",
+            "title",
+            "preview",
+            "last_modified_time",
+            "workspace_uris",
+            "status",
+            "parent_conversation_id",
+            "nesting_depth",
+            "not_fully_idle",
+            "killed"
+        ]
+        let selected = desired.filter { available.contains($0) }
+        let idxByCol = Dictionary(uniqueKeysWithValues: selected.enumerated().map { ($0.element, Int32($0.offset)) })
+        let selectList = selected.joined(separator: ", ")
+
+        var rootFilters: [String] = []
+        if available.contains("parent_conversation_id") {
+            rootFilters.append("COALESCE(parent_conversation_id, '') = ''")
+        }
+        if available.contains("nesting_depth") {
+            rootFilters.append("COALESCE(nesting_depth, 0) = 0")
+        }
+        let whereClause = rootFilters.isEmpty ? "" : "WHERE \(rootFilters.joined(separator: " AND "))"
+        let orderClause = available.contains("last_modified_time") ? "ORDER BY last_modified_time DESC" : ""
+
+        func readThread(from stmt: OpaquePointer) -> DiscoveredAntigravityThread? {
+            guard let idIdx = idxByCol["conversation_id"],
+                  let sessionId = columnString(stmt, index: idIdx) else {
+                return nil
+            }
+            let statusText = idxByCol["status"].flatMap { columnString(stmt, index: $0) }
+            let notFullyIdle = idxByCol["not_fully_idle"].map { sqlite3_column_int(stmt, $0) != 0 } ?? false
+            let killed = idxByCol["killed"].map { sqlite3_column_int(stmt, $0) != 0 } ?? false
+            let ownState = classifyAntigravityStatus(statusText: statusText, notFullyIdle: notFullyIdle, killed: killed)
+            let childInfo = killed ? nil : childAggregate[sessionId]
+
+            let effectiveState: AntigravityRuntimeState?
+            if killed {
+                effectiveState = .idle
+            } else if ownState == .waiting {
+                effectiveState = .waiting
+            } else if let childInfo {
+                effectiveState = mergeState(ownState, childInfo.state)
+            } else {
+                effectiveState = ownState
+            }
+            guard let runtimeState = effectiveState else {
+                return nil
+            }
+
+            let rawTitle = idxByCol["title"].flatMap { columnString(stmt, index: $0) }
+            let rawPreview = idxByCol["preview"].flatMap { columnString(stmt, index: $0) }
+            let resolvedTitle: ResolvedConversationTitle? = {
+                if let rawTitle, let cleaned = TaskTitleExtractor.cleanConversationTitle(rawTitle) {
+                    return ResolvedConversationTitle(title: cleaned, source: .canonical)
+                }
+                if let rawPreview {
+                    if looksLikeRawPrompt(rawPreview, firstUserMessage: nil) {
+                        if let promptTitle = TaskTitleExtractor.extractFromPromptOnly(rawPreview, maxLength: 40) {
+                            return ResolvedConversationTitle(title: promptTitle, source: .prompt)
+                        }
+                    } else if let promptTitle = TaskTitleExtractor.extractFromPromptOnly(rawPreview, maxLength: 40) {
+                        return ResolvedConversationTitle(title: promptTitle, source: .prompt)
+                    } else if let cleaned = TaskTitleExtractor.cleanConversationTitle(rawPreview) {
+                        return ResolvedConversationTitle(title: cleaned, source: .canonical)
+                    }
+                }
+                return nil
+            }()
+
+            let cwd = idxByCol["workspace_uris"].flatMap { parseAntigravityWorkspaceCwd(columnString(stmt, index: $0)) }
+            let ownUpdatedAt = idxByCol["last_modified_time"].flatMap { parseAntigravityTimestamp(columnString(stmt, index: $0)) } ?? .distantPast
+            let updatedAt = max(ownUpdatedAt, childInfo?.latestModDate ?? .distantPast)
+
+            return DiscoveredAntigravityThread(
+                sessionId: sessionId,
+                title: resolvedTitle,
+                cwd: cwd,
+                updatedAt: updatedAt,
+                runtimeState: runtimeState
+            )
+        }
+
+        var results: [DiscoveredAntigravityThread] = []
+        var seenIds = Set<String>()
+
+        let clampedLimit = max(1, limit)
+        let mainSQL = "SELECT \(selectList) FROM conversation_summaries \(whereClause) \(orderClause) LIMIT ?;"
+        var mainStmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, mainSQL, -1, &mainStmt, nil) == SQLITE_OK, let prepared = mainStmt {
+            defer { sqlite3_finalize(prepared) }
+            sqlite3_bind_int(prepared, 1, Int32(clampedLimit))
+            while sqlite3_step(prepared) == SQLITE_ROW {
+                if let thread = readThread(from: prepared), seenIds.insert(thread.sessionId).inserted {
+                    results.append(thread)
+                }
+            }
+        } else if let mainStmt {
+            sqlite3_finalize(mainStmt)
+        }
+
+        let missingTracked = trackedSessionIds.subtracting(seenIds)
+        if !missingTracked.isEmpty {
+            let trackedSQL = "SELECT \(selectList) FROM conversation_summaries WHERE conversation_id = ? LIMIT 1;"
+            var trackedStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, trackedSQL, -1, &trackedStmt, nil) == SQLITE_OK, let prepared = trackedStmt {
+                defer { sqlite3_finalize(prepared) }
+                for id in missingTracked {
+                    sqlite3_reset(prepared)
+                    sqlite3_clear_bindings(prepared)
+                    sqlite3_bind_text(prepared, 1, id, -1, sqliteTransient)
+                    if sqlite3_step(prepared) == SQLITE_ROW,
+                       let thread = readThread(from: prepared),
+                       seenIds.insert(thread.sessionId).inserted {
+                        results.append(thread)
+                    }
+                }
+            } else if let trackedStmt {
+                sqlite3_finalize(trackedStmt)
+            }
+        }
+
+        return results
     }
     #endif
 }
