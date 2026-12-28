@@ -1,4 +1,5 @@
 import AppKit
+import BrownieCore
 import SwiftUI
 
 /// Native drag handle so the borderless floating panel drags smoothly across macOS 14–27
@@ -55,28 +56,31 @@ struct PanelDragArea: NSViewRepresentable {
 /// Subtle bottom-right resize grip so borderless floating panels are easy to resize diagonally.
 struct PanelResizeHandle: NSViewRepresentable {
     var onResizeStart: (() -> Void)? = nil
+    var onResizeChange: ((NSRect) -> Void)? = nil
     var onResizeEnd: ((NSRect) -> Void)? = nil
 
     func makeNSView(context: Context) -> ResizeGripNSView {
         let view = ResizeGripNSView()
         view.onResizeStart = onResizeStart
+        view.onResizeChange = onResizeChange
         view.onResizeEnd = onResizeEnd
         return view
     }
 
     func updateNSView(_ nsView: ResizeGripNSView, context: Context) {
         nsView.onResizeStart = onResizeStart
+        nsView.onResizeChange = onResizeChange
         nsView.onResizeEnd = onResizeEnd
     }
 
     final class ResizeGripNSView: NSView {
         var onResizeStart: (() -> Void)?
+        var onResizeChange: ((NSRect) -> Void)?
         var onResizeEnd: ((NSRect) -> Void)?
 
-        private var initialMouse: NSPoint = .zero
-        private var initialFrame: NSRect = .zero
-
         override var mouseDownCanMoveWindow: Bool { false }
+
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
         override func resetCursorRects() {
             if #available(macOS 15.0, *) {
@@ -101,17 +105,8 @@ struct PanelResizeHandle: NSViewRepresentable {
 
         override func mouseDown(with event: NSEvent) {
             guard let window else { return }
-            initialMouse = NSEvent.mouseLocation
-            initialFrame = window.frame
-            onResizeStart?()
-        }
-
-        override func mouseDragged(with event: NSEvent) {
-            guard let window else { return }
-            let current = NSEvent.mouseLocation
-            let dx = current.x - initialMouse.x
-            let dy = current.y - initialMouse.y
-
+            let initialMouse = NSEvent.mouseLocation
+            let initialFrame = window.frame
             let visibleFrame = window.screen?.visibleFrame
                 ?? NSScreen.main?.visibleFrame
                 ?? NSScreen.screens.first?.visibleFrame
@@ -130,28 +125,48 @@ struct PanelResizeHandle: NSViewRepresentable {
                 maxHLimit = window.maxSize.height
             }
 
-            let newW = min(max(initialFrame.width + dx, minW), maxWLimit)
-            let newH = min(max(initialFrame.height - dy, minH), maxHLimit)
-            let newY = initialFrame.maxY - newH
-            guard initialFrame.minX.isFinite, newY.isFinite, newW.isFinite, newH.isFinite else {
-                return
+            let changeHandler = onResizeChange
+            let endHandler = onResizeEnd
+            onResizeStart?()
+            defer {
+                endHandler?(window.frame)
             }
 
-            window.setFrame(
-                NSRect(
+            window.trackEvents(
+                matching: [.leftMouseDragged, .leftMouseUp],
+                timeout: Double.greatestFiniteMagnitude,
+                mode: .eventTracking
+            ) { trackedEvent, stop in
+                guard let trackedEvent else {
+                    stop.pointee = true
+                    return
+                }
+                if trackedEvent.type == .leftMouseUp {
+                    stop.pointee = true
+                    return
+                }
+                guard trackedEvent.type == .leftMouseDragged else { return }
+
+                let current = NSEvent.mouseLocation
+                let dx = current.x - initialMouse.x
+                let dy = current.y - initialMouse.y
+                let newW = min(max(initialFrame.width + dx, minW), maxWLimit)
+                let newH = min(max(initialFrame.height - dy, minH), maxHLimit)
+                let newY = initialFrame.maxY - newH
+                guard initialFrame.minX.isFinite, newY.isFinite, newW.isFinite, newH.isFinite else {
+                    return
+                }
+
+                let nextFrame = NSRect(
                     x: initialFrame.minX.rounded(),
                     y: newY.rounded(),
                     width: newW.rounded(),
                     height: newH.rounded()
-                ),
-                display: true
-            )
-            window.invalidateShadow()
-        }
-
-        override func mouseUp(with event: NSEvent) {
-            guard let window else { return }
-            onResizeEnd?(window.frame)
+                )
+                window.setFrame(nextFrame, display: true)
+                window.invalidateShadow()
+                changeHandler?(nextFrame)
+            }
         }
     }
 }
@@ -160,9 +175,18 @@ struct PanelResizeHandle: NSViewRepresentable {
 /// desktop floating mode and menu-bar-anchored popover mode.
 @MainActor
 final class FloatingPanelController: NSObject, NSWindowDelegate {
-    private static let defaultFullSize = CGSize(width: 340, height: 380)
-    private static let fullMinSize = CGSize(width: 280, height: 200)
-    private static let fullMaxSize = CGSize(width: 720, height: 920)
+    private static let defaultFullSize = CGSize(
+        width: FloatingPanelSizing.defaultFullSize.width,
+        height: FloatingPanelSizing.defaultFullSize.height
+    )
+    private static let fullMinSize = CGSize(
+        width: FloatingPanelSizing.fullMinSize.width,
+        height: FloatingPanelSizing.fullMinSize.height
+    )
+    private static let fullMaxSize = CGSize(
+        width: FloatingPanelSizing.fullMaxSize.width,
+        height: FloatingPanelSizing.fullMaxSize.height
+    )
     private static let defaultMiniSize = CGSize(width: 120, height: 40)
 
     private let store: SessionStore
@@ -171,6 +195,10 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
     private var panel: KeyableNonActivatingPanel?
     private var didSetInitialPosition: Bool = false
     private var lastMiniSize: CGSize = FloatingPanelController.defaultMiniSize
+    private var lastFullPanelSize: CGSize? = nil
+    private var currentRenderedMiniMode: Bool = false
+    private var pendingPersistFrame: NSRect? = nil
+    private var pendingPersistWorkItem: DispatchWorkItem? = nil
     private var isApplyingProgrammaticFrame: Bool = false
     private var isUserResizingViaHandle: Bool = false
     private var pendingMiniTargetSize: CGSize? = nil
@@ -194,6 +222,9 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
     func show(anchoredTo statusButton: NSStatusBarButton? = nil) {
         let targetPanel = ensurePanel()
         applyFloatingConfiguration(to: targetPanel)
+        if currentRenderedMiniMode != isMiniMode {
+            applyCurrentPanelMode()
+        }
 
         if store.settings.isFloatingPinned {
             if !didSetInitialPosition {
@@ -221,10 +252,15 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
     }
 
     func hide() {
+        flushPendingFramePersistence()
         panel?.orderOut(nil)
     }
 
     func resetPosition() {
+        pendingPersistWorkItem?.cancel()
+        pendingPersistWorkItem = nil
+        pendingPersistFrame = nil
+        lastFullPanelSize = nil
         didSetInitialPosition = false
         store.clearFloatingOrigin()
         let targetPanel = ensurePanel()
@@ -239,6 +275,7 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
             targetPanel.minSize = Self.fullMinSize
             targetPanel.maxSize = Self.fullMaxSize
         }
+        currentRenderedMiniMode = isMiniMode
         targetPanel.setContentSize(targetSize)
         isApplyingProgrammaticFrame = false
         placeTopRight(for: targetPanel)
@@ -354,6 +391,7 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
               size.width > 20, size.height > 20 else {
             return
         }
+        captureFullSizeBeforeCollapsingIfNeeded()
         let targetW = min(max(ceil(size.width), 104), 360)
         let targetH = min(max(ceil(size.height), 36), 56)
         let targetSize = CGSize(width: targetW, height: targetH)
@@ -378,6 +416,7 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
 
     private func applyMiniSize(_ targetSize: CGSize) {
         guard isMiniMode, let panel else { return }
+        captureFullSizeBeforeCollapsingIfNeeded()
         let targetW = targetSize.width
         let targetH = targetSize.height
         let oldFrame = panel.frame
@@ -405,18 +444,26 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
         let newFrame = NSRect(x: newX.rounded(), y: newY.rounded(), width: targetW, height: targetH)
         guard abs(oldFrame.width - targetW) > 0.5 || abs(oldFrame.height - targetH) > 0.5
             || panel.minSize != targetSize || panel.maxSize != targetSize else {
+            currentRenderedMiniMode = true
             return
         }
 
         isApplyingProgrammaticFrame = true
         defer { isApplyingProgrammaticFrame = false }
+        currentRenderedMiniMode = true
         panel.minSize = targetSize
         panel.maxSize = targetSize
         panel.setFrame(newFrame, display: false)
+        panel.contentView?.needsLayout = true
         panel.invalidateShadow()
     }
 
     func syncPanelMode() {
+        if isMiniMode {
+            captureFullSizeBeforeCollapsingIfNeeded()
+        } else {
+            pendingMiniTargetSize = nil
+        }
         guard !isModeSyncScheduled else { return }
         isModeSyncScheduled = true
         DispatchQueue.main.async {
@@ -429,6 +476,12 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
     private func applyCurrentPanelMode() {
         isModeSyncScheduled = false
         guard let panel else { return }
+
+        if isMiniMode {
+            captureFullSizeBeforeCollapsingIfNeeded()
+        } else {
+            pendingMiniTargetSize = nil
+        }
 
         let oldFrame = panel.frame
         let visibleFrame = screenForFrame(oldFrame)?.visibleFrame
@@ -464,6 +517,7 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
         let newFrame = NSRect(x: newX.rounded(), y: newY.rounded(), width: targetW, height: targetH)
         isApplyingProgrammaticFrame = true
         defer { isApplyingProgrammaticFrame = false }
+        currentRenderedMiniMode = isMiniMode
         if isMiniMode {
             panel.minSize = targetSize
             panel.maxSize = targetSize
@@ -472,34 +526,83 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
             panel.maxSize = Self.fullMaxSize
         }
         panel.setFrame(newFrame, display: false)
+        panel.contentView?.needsLayout = true
         panel.invalidateShadow()
     }
 
     private func resolvedFullPanelSize(for visibleFrame: NSRect?) -> CGSize {
-        let rawW = CGFloat(store.settings.floatingWindowWidth ?? Double(Self.defaultFullSize.width))
-        let rawH = CGFloat(store.settings.floatingWindowHeight ?? Double(Self.defaultFullSize.height))
-        var maxW = Self.fullMaxSize.width
-        var maxH = Self.fullMaxSize.height
-        if let visibleFrame {
-            maxW = max(Self.fullMinSize.width, min(maxW, visibleFrame.width - 16))
-            maxH = max(Self.fullMinSize.height, min(maxH, visibleFrame.height - 16))
+        let inMemory = lastFullPanelSize.map {
+            FloatingPanelSize(width: Double($0.width), height: Double($0.height))
         }
-        let clampedW = rawW.isFinite ? min(max(rawW.rounded(), Self.fullMinSize.width), maxW) : Self.defaultFullSize.width
-        let clampedH = rawH.isFinite ? min(max(rawH.rounded(), Self.fullMinSize.height), maxH) : Self.defaultFullSize.height
-        return CGSize(width: clampedW, height: clampedH)
+        let resolved = FloatingPanelSizing.resolveFullPanelSize(
+            inMemory: inMemory,
+            persistedWidth: store.settings.floatingWindowWidth,
+            persistedHeight: store.settings.floatingWindowHeight,
+            visibleMaxWidth: visibleFrame.map { Double($0.width) },
+            visibleMaxHeight: visibleFrame.map { Double($0.height) }
+        )
+        return CGSize(width: resolved.width, height: resolved.height)
     }
 
-    private func persistFrameIfNeeded(_ frame: NSRect) {
-        guard !isMiniMode,
-              frame.origin.x.isFinite, frame.origin.y.isFinite,
-              frame.width.isFinite, frame.height.isFinite else {
+    private func captureFullSizeBeforeCollapsingIfNeeded() {
+        guard isMiniMode, !currentRenderedMiniMode, let panel else { return }
+        recordFullPanelFrame(panel.frame, persistImmediately: true)
+    }
+
+    private func recordFullPanelFrame(_ frame: NSRect, persistImmediately: Bool) {
+        guard frame.origin.x.isFinite,
+              frame.origin.y.isFinite,
+              FloatingPanelSizing.isValidFullPanelSize(width: Double(frame.width), height: Double(frame.height)) else {
+            return
+        }
+        let roundedFrame = NSRect(
+            x: frame.origin.x.rounded(),
+            y: frame.origin.y.rounded(),
+            width: frame.width.rounded(),
+            height: frame.height.rounded()
+        )
+        lastFullPanelSize = roundedFrame.size
+
+        if persistImmediately {
+            pendingPersistWorkItem?.cancel()
+            pendingPersistWorkItem = nil
+            pendingPersistFrame = nil
+            store.updateFloatingFrame(
+                x: Double(roundedFrame.origin.x),
+                y: Double(roundedFrame.origin.y),
+                width: Double(roundedFrame.width),
+                height: Double(roundedFrame.height)
+            )
+            return
+        }
+
+        pendingPersistFrame = roundedFrame
+        pendingPersistWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            Task { @MainActor in
+                self.flushPendingFramePersistence()
+            }
+        }
+        pendingPersistWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: workItem)
+    }
+
+    func flushPendingFramePersistence() {
+        pendingPersistWorkItem?.cancel()
+        pendingPersistWorkItem = nil
+        guard let frame = pendingPersistFrame else { return }
+        pendingPersistFrame = nil
+        guard frame.origin.x.isFinite,
+              frame.origin.y.isFinite,
+              FloatingPanelSizing.isValidFullPanelSize(width: Double(frame.width), height: Double(frame.height)) else {
             return
         }
         store.updateFloatingFrame(
-            x: Double(frame.origin.x),
-            y: Double(frame.origin.y),
-            width: Double(frame.width),
-            height: Double(frame.height)
+            x: Double(frame.origin.x.rounded()),
+            y: Double(frame.origin.y.rounded()),
+            width: Double(frame.width.rounded()),
+            height: Double(frame.height.rounded())
         )
     }
 
@@ -528,35 +631,49 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
               window === panel else {
             return
         }
+        if pendingPersistFrame != nil {
+            pendingPersistFrame?.origin = NSPoint(
+                x: panel.frame.origin.x.rounded(),
+                y: panel.frame.origin.y.rounded()
+            )
+        }
         store.updateFloatingOrigin(x: Double(panel.frame.origin.x), y: Double(panel.frame.origin.y))
     }
 
     func windowDidResize(_ notification: Notification) {
-        guard !isApplyingProgrammaticFrame,
-              !isUserResizingViaHandle,
-              !isMiniMode,
+        guard !isUserResizingViaHandle,
               let panel,
               panel.isVisible,
               let window = notification.object as? NSWindow,
-              window === panel else {
+              window === panel,
+              FloatingPanelSizing.shouldRecordUserResize(
+                  isApplyingProgrammaticFrame: isApplyingProgrammaticFrame,
+                  isMiniMode: isMiniMode,
+                  currentRenderedMiniMode: currentRenderedMiniMode,
+                  width: Double(panel.frame.width),
+                  height: Double(panel.frame.height)
+              ) else {
             return
         }
         panel.invalidateShadow()
-        if !panel.inLiveResize {
-            persistFrameIfNeeded(panel.frame)
-        }
+        recordFullPanelFrame(panel.frame, persistImmediately: !panel.inLiveResize)
     }
 
     func windowDidEndLiveResize(_ notification: Notification) {
-        guard !isApplyingProgrammaticFrame,
-              !isMiniMode,
-              let panel,
+        guard let panel,
               panel.isVisible,
               let window = notification.object as? NSWindow,
-              window === panel else {
+              window === panel,
+              FloatingPanelSizing.shouldRecordUserResize(
+                  isApplyingProgrammaticFrame: isApplyingProgrammaticFrame,
+                  isMiniMode: isMiniMode,
+                  currentRenderedMiniMode: currentRenderedMiniMode,
+                  width: Double(panel.frame.width),
+                  height: Double(panel.frame.height)
+              ) else {
             return
         }
-        persistFrameIfNeeded(panel.frame)
+        recordFullPanelFrame(panel.frame, persistImmediately: true)
     }
 
     // MARK: - Panel Construction & Positioning
@@ -565,6 +682,13 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
         if let panel {
             return panel
         }
+
+        if let savedW = store.settings.floatingWindowWidth,
+           let savedH = store.settings.floatingWindowHeight,
+           FloatingPanelSizing.isValidFullPanelSize(width: savedW, height: savedH) {
+            lastFullPanelSize = CGSize(width: savedW.rounded(), height: savedH.rounded())
+        }
+        currentRenderedMiniMode = isMiniMode
 
         let initialSize: CGSize = isMiniMode
             ? lastMiniSize
@@ -604,10 +728,13 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
             onResizeHandleStart: { [weak self] in
                 self?.isUserResizingViaHandle = true
             },
+            onResizeHandleChange: { [weak self] frame in
+                self?.recordFullPanelFrame(frame, persistImmediately: false)
+            },
             onResizeHandleEnd: { [weak self] frame in
                 guard let self else { return }
                 self.isUserResizingViaHandle = false
-                self.persistFrameIfNeeded(frame)
+                self.recordFullPanelFrame(frame, persistImmediately: true)
             },
             onHidePanel: { [weak self] in
                 self?.hide()

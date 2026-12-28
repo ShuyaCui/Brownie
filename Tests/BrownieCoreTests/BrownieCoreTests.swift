@@ -1967,6 +1967,141 @@ final class BrownieCoreTests: XCTestCase {
     }
     #endif
 
+    // MARK: - Floating Panel Sizing
+
+    func testFloatingPanelSizingPreservesResizedDimensionsAcrossCollapseExpand() throws {
+        // 1. Valid vs invalid full-panel sizes
+        XCTAssertFalse(FloatingPanelSizing.isValidFullPanelSize(width: 120, height: 40))
+        XCTAssertFalse(FloatingPanelSizing.isValidFullPanelSize(width: .nan, height: 400))
+        XCTAssertFalse(FloatingPanelSizing.isValidFullPanelSize(width: 400, height: .infinity))
+        XCTAssertFalse(FloatingPanelSizing.isValidFullPanelSize(width: 278, height: 200))
+        XCTAssertTrue(FloatingPanelSizing.isValidFullPanelSize(width: 280, height: 200))
+        XCTAssertTrue(FloatingPanelSizing.isValidFullPanelSize(width: 520, height: 610))
+
+        // 2. Resize recording guards
+        XCTAssertFalse(
+            FloatingPanelSizing.shouldRecordUserResize(
+                isApplyingProgrammaticFrame: true,
+                isMiniMode: false,
+                currentRenderedMiniMode: false,
+                width: 520,
+                height: 610
+            )
+        )
+        XCTAssertFalse(
+            FloatingPanelSizing.shouldRecordUserResize(
+                isApplyingProgrammaticFrame: false,
+                isMiniMode: true,
+                currentRenderedMiniMode: false,
+                width: 520,
+                height: 610
+            )
+        )
+        XCTAssertFalse(
+            FloatingPanelSizing.shouldRecordUserResize(
+                isApplyingProgrammaticFrame: false,
+                isMiniMode: false,
+                currentRenderedMiniMode: true,
+                width: 120,
+                height: 40
+            )
+        )
+        XCTAssertFalse(
+            FloatingPanelSizing.shouldRecordUserResize(
+                isApplyingProgrammaticFrame: false,
+                isMiniMode: false,
+                currentRenderedMiniMode: true,
+                width: 520,
+                height: 610
+            )
+        )
+        XCTAssertFalse(
+            FloatingPanelSizing.shouldRecordUserResize(
+                isApplyingProgrammaticFrame: false,
+                isMiniMode: false,
+                currentRenderedMiniMode: false,
+                width: 120,
+                height: 40
+            )
+        )
+        XCTAssertTrue(
+            FloatingPanelSizing.shouldRecordUserResize(
+                isApplyingProgrammaticFrame: false,
+                isMiniMode: false,
+                currentRenderedMiniMode: false,
+                width: 520,
+                height: 610
+            )
+        )
+
+        // 3. Resolution precedence and screen clamping
+        XCTAssertEqual(
+            FloatingPanelSizing.resolveFullPanelSize(
+                inMemory: FloatingPanelSize(width: 520.4, height: 610.6),
+                persistedWidth: 400,
+                persistedHeight: 450,
+                visibleMaxWidth: 1440,
+                visibleMaxHeight: 900
+            ),
+            FloatingPanelSize(width: 520, height: 611)
+        )
+        XCTAssertEqual(
+            FloatingPanelSizing.resolveFullPanelSize(
+                inMemory: nil,
+                persistedWidth: 480,
+                persistedHeight: 540,
+                visibleMaxWidth: 1440,
+                visibleMaxHeight: 900
+            ),
+            FloatingPanelSize(width: 480, height: 540)
+        )
+        XCTAssertEqual(
+            FloatingPanelSizing.resolveFullPanelSize(
+                inMemory: FloatingPanelSize(width: 120, height: 40),
+                persistedWidth: 480,
+                persistedHeight: 540,
+                visibleMaxWidth: 1440,
+                visibleMaxHeight: 900
+            ),
+            FloatingPanelSize(width: 480, height: 540)
+        )
+        XCTAssertEqual(
+            FloatingPanelSizing.resolveFullPanelSize(
+                inMemory: nil,
+                persistedWidth: nil,
+                persistedHeight: nil,
+                visibleMaxWidth: 1440,
+                visibleMaxHeight: 900
+            ),
+            FloatingPanelSizing.defaultFullSize
+        )
+        XCTAssertEqual(
+            FloatingPanelSizing.resolveFullPanelSize(
+                inMemory: FloatingPanelSize(width: 680, height: 850),
+                persistedWidth: nil,
+                persistedHeight: nil,
+                visibleMaxWidth: 616,
+                visibleMaxHeight: 516
+            ),
+            FloatingPanelSize(width: 600, height: 500)
+        )
+
+        // 4. AppSettings JSON round-trip preserves floatingWindowWidth / Height
+        let original = AppSettings(
+            isFloatingPinned: true,
+            isMiniCollapsed: true,
+            floatingWindowX: 120,
+            floatingWindowY: 240,
+            floatingWindowWidth: 520,
+            floatingWindowHeight: 610
+        )
+        let data = try JSONEncoder().encode(original)
+        let decoded = try JSONDecoder().decode(AppSettings.self, from: data)
+        XCTAssertEqual(decoded.floatingWindowWidth, 520)
+        XCTAssertEqual(decoded.floatingWindowHeight, 610)
+        XCTAssertEqual(decoded, original)
+    }
+
     // MARK: - Test Helpers
 
     private func makeTempDirectory() throws -> URL {

@@ -8,6 +8,7 @@ struct PopoverContentView: View {
     var onMiniPreferredSizeChange: (CGSize) -> Void = { _ in }
     var onPanelModeChange: () -> Void = {}
     var onResizeHandleStart: () -> Void = {}
+    var onResizeHandleChange: (NSRect) -> Void = { _ in }
     var onResizeHandleEnd: (NSRect) -> Void = { _ in }
     var onHidePanel: () -> Void = {}
     var onResetPosition: () -> Void = {}
@@ -110,6 +111,7 @@ struct PopoverContentView: View {
         .overlay(alignment: .bottomTrailing) {
             PanelResizeHandle(
                 onResizeStart: onResizeHandleStart,
+                onResizeChange: onResizeHandleChange,
                 onResizeEnd: onResizeHandleEnd
             )
             .frame(width: 16, height: 16)
