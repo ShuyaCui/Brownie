@@ -2102,6 +2102,172 @@ final class BrownieCoreTests: XCTestCase {
         XCTAssertEqual(decoded, original)
     }
 
+    // MARK: - Codex Internal / App-Generated Filtering
+
+    func testCodexInternalAppGeneratedPromptFiltering() async throws {
+        // 1. Prompt & truncated-title detection
+        XCTAssertTrue(
+            ConversationTitleResolver.isCodexInternalPrompt(
+                "This is an app-generated request for a suggested next user message. The user did not write this prompt."
+            )
+        )
+        XCTAssertTrue(
+            ConversationTitleResolver.isCodexInternalPrompt(
+                "This is an app-generated request for a..."
+            )
+        )
+        XCTAssertTrue(
+            ConversationTitleResolver.isCodexInternalPrompt(
+                "  \"This is an app-generated\nrequest for a suggested next user message.\"  "
+            )
+        )
+        XCTAssertTrue(
+            ConversationTitleResolver.isCodexInternalPrompt(
+                "Consolidate the supplied rollout summaries into memory_summary.md for future runs."
+            )
+        )
+        XCTAssertTrue(
+            ConversationTitleResolver.isCodexInternalPrompt(
+                "Consolidate the supplied rollout summari..."
+            )
+        )
+        XCTAssertFalse(
+            ConversationTitleResolver.isCodexInternalPrompt("Fix the login redirect bug")
+        )
+        XCTAssertFalse(
+            ConversationTitleResolver.isCodexInternalPrompt("请帮我检查一下 codex hooks")
+        )
+        XCTAssertFalse(ConversationTitleResolver.isCodexInternalPrompt(nil))
+        XCTAssertFalse(ConversationTitleResolver.isCodexInternalPrompt("   "))
+
+        // 2. HookNormalizer filtering (UserPromptSubmit + Stop via transcript_path)
+        let fm = FileManager.default
+        let tempHome = try makeTempDirectory()
+        defer { try? fm.removeItem(at: tempHome) }
+
+        let codexDir = tempHome.appendingPathComponent(".codex", isDirectory: true)
+        let now = Date()
+        let comps = Calendar(identifier: .gregorian).dateComponents([.year, .month, .day], from: now)
+        let dayDir = codexDir
+            .appendingPathComponent("sessions", isDirectory: true)
+            .appendingPathComponent(String(format: "%04d", comps.year ?? 2026), isDirectory: true)
+            .appendingPathComponent(String(format: "%02d", comps.month ?? 1), isDirectory: true)
+            .appendingPathComponent(String(format: "%02d", comps.day ?? 1), isDirectory: true)
+        try fm.createDirectory(at: dayDir, withIntermediateDirectories: true)
+
+        let suggestionId = "01a30000-0000-7000-8000-000000000001"
+        let memoryId = "01a30000-0000-7000-8000-000000000002"
+        let realId = "01a30000-0000-7000-8000-000000000003"
+
+        let suggestionRolloutURL = dayDir.appendingPathComponent("rollout-2026-12-28T10-00-00-\(suggestionId).jsonl")
+        let memoryRolloutURL = dayDir.appendingPathComponent("rollout-2026-12-28T10-01-00-\(memoryId).jsonl")
+        let realRolloutURL = dayDir.appendingPathComponent("rollout-2026-12-28T10-02-00-\(realId).jsonl")
+
+        let suggestionRollout = [
+            #"{"type":"session_meta","payload":{"id":"\#(suggestionId)","cwd":"/Users/suya/Projects/app","source":"vscode"}}"#,
+            #"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"This is an app-generated request for a suggested next user message. The user did not write this prompt."}]}}"#,
+            #"{"type":"event_msg","payload":{"type":"item_completed"}}"#
+        ].joined(separator: "\n")
+        try Data(suggestionRollout.utf8).write(to: suggestionRolloutURL)
+
+        let memoryRollout = [
+            #"{"type":"session_meta","payload":{"id":"\#(memoryId)","cwd":"/Users/suya/Projects/app","source":"vscode"}}"#,
+            #"{"type":"event_msg","payload":{"type":"user_message","message":"Consolidate the supplied rollout summaries into memory_summary.md"}}"#,
+            #"{"type":"event_msg","payload":{"type":"item_completed"}}"#
+        ].joined(separator: "\n")
+        try Data(memoryRollout.utf8).write(to: memoryRolloutURL)
+
+        let realRollout = [
+            #"{"type":"session_meta","payload":{"id":"\#(realId)","cwd":"/Users/suya/Projects/app","source":"vscode"}}"#,
+            #"{"type":"event_msg","payload":{"type":"user_message","message":"Fix the login redirect bug"}}"#,
+            #"{"type":"event_msg","payload":{"type":"item_completed"}}"#
+        ].joined(separator: "\n")
+        try Data(realRollout.utf8).write(to: realRolloutURL)
+
+        let appGenPromptData = Data(
+            #"{"session_id":"\#(suggestionId)","prompt":"This is an app-generated request for a suggested next user message. The user did not write this prompt.","cwd":"/Users/suya/Projects/app"}"#.utf8
+        )
+        XCTAssertNil(HookNormalizer.normalize(source: .codex, eventName: "UserPromptSubmit", stdinData: appGenPromptData))
+
+        let memoryPromptData = Data(
+            #"{"session_id":"\#(memoryId)","prompt":"Consolidate the supplied rollout summaries into memory_summary.md for future runs.","cwd":"/Users/suya/Projects/app"}"#.utf8
+        )
+        XCTAssertNil(HookNormalizer.normalize(source: .codex, eventName: "UserPromptSubmit", stdinData: memoryPromptData))
+
+        let internalStopData = try JSONSerialization.data(withJSONObject: [
+            "session_id": suggestionId,
+            "cwd": "/Users/suya/Projects/app",
+            "transcript_path": suggestionRolloutURL.path
+        ])
+        XCTAssertNil(HookNormalizer.normalize(source: .codex, eventName: "Stop", stdinData: internalStopData))
+
+        let realStopData = try JSONSerialization.data(withJSONObject: [
+            "session_id": realId,
+            "cwd": "/Users/suya/Projects/app",
+            "transcript_path": realRolloutURL.path
+        ])
+        let realStopEvent = try XCTUnwrap(HookNormalizer.normalize(source: .codex, eventName: "Stop", stdinData: realStopData))
+        XCTAssertEqual(realStopEvent.status, .done)
+        XCTAssertEqual(realStopEvent.sessionId, realId)
+
+        // 3. Rollout-only discovery skips internal threads while keeping real active thread
+        let resolver = ConversationTitleResolver(homeDirectory: tempHome, environment: [:])
+        let discovered = await resolver.discoverActiveCodexThreads(now: now, trackedSessionIds: [])
+        XCTAssertEqual(Set(discovered.map(\.sessionId)), Set([realId]))
+    }
+
+    #if canImport(SQLite3)
+    func testCodexInternalSQLiteThreadDiscoveryFiltering() async throws {
+        let fm = FileManager.default
+        let tempHome = try makeTempDirectory()
+        defer { try? fm.removeItem(at: tempHome) }
+
+        let codexDir = tempHome.appendingPathComponent(".codex", isDirectory: true)
+        let rolloutsDir = codexDir.appendingPathComponent("rollouts", isDirectory: true)
+        try fm.createDirectory(at: rolloutsDir, withIntermediateDirectories: true)
+
+        let now = Date()
+        let nowSec = Int64(now.timeIntervalSince1970)
+        let nowMs = nowSec * 1000
+
+        let suggestionURL = rolloutsDir.appendingPathComponent("rollout-suggestion.jsonl")
+        let memoryURL = rolloutsDir.appendingPathComponent("rollout-memory.jsonl")
+        let realURL = rolloutsDir.appendingPathComponent("rollout-real.jsonl")
+
+        try Data(#"{"type":"event_msg","payload":{"type":"item_completed"}}"#.utf8).write(to: suggestionURL)
+        try Data(#"{"type":"event_msg","payload":{"type":"item_completed"}}"#.utf8).write(to: memoryURL)
+        try Data(#"{"type":"event_msg","payload":{"type":"item_completed"}}"#.utf8).write(to: realURL)
+
+        let dbURL = codexDir.appendingPathComponent("state_5.sqlite")
+        try executeSQL(at: dbURL, statements: [
+            """
+            CREATE TABLE threads (
+                id TEXT PRIMARY KEY,
+                rollout_path TEXT,
+                updated_at INTEGER,
+                updated_at_ms INTEGER,
+                source TEXT,
+                thread_source TEXT,
+                cwd TEXT,
+                name TEXT,
+                title TEXT,
+                preview TEXT,
+                first_user_message TEXT,
+                archived INTEGER,
+                attached_thread_parent_id TEXT
+            );
+            """,
+            "INSERT INTO threads VALUES ('cx-suggestion', '\(suggestionURL.path)', \(nowSec), \(nowMs), 'vscode', NULL, '/Users/suya/Projects/app', '', '', 'This is an app-generated request for a suggested next user message. The user did not write this.', 'This is an app-generated request for a suggested next user message.', 0, NULL);",
+            "INSERT INTO threads VALUES ('cx-memory', '\(memoryURL.path)', \(nowSec), \(nowMs), 'vscode', NULL, '/Users/suya/Projects/app', '', 'Consolidate the supplied rollout summaries into memory_summary.md', '', '', 0, NULL);",
+            "INSERT INTO threads VALUES ('cx-real', '\(realURL.path)', \(nowSec), \(nowMs), 'vscode', NULL, '/Users/suya/Projects/app', 'Fix login bug', '', 'Fix login bug', 'Fix login bug', 0, NULL);"
+        ])
+
+        let resolver = ConversationTitleResolver(homeDirectory: tempHome, environment: [:])
+        let discovered = await resolver.discoverActiveCodexThreads(now: now, trackedSessionIds: ["cx-suggestion"])
+        XCTAssertEqual(Set(discovered.map(\.sessionId)), Set(["cx-real"]))
+    }
+    #endif
+
     // MARK: - Test Helpers
 
     private func makeTempDirectory() throws -> URL {

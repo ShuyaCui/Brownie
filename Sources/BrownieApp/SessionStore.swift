@@ -353,6 +353,13 @@ final class SessionStore {
             }
         }
 
+        if event.source == .codex
+            && (ConversationTitleResolver.isCodexInternalPrompt(event.promptText)
+                || ConversationTitleResolver.isCodexInternalPrompt(event.conversationTitle)) {
+            if needsPersist { persistState() }
+            return
+        }
+
         antigravityIdleStreakBySessionId.removeValue(forKey: event.sessionId)
         codexIdleStreakBySessionId.removeValue(forKey: event.sessionId)
 
@@ -1922,10 +1929,19 @@ final class SessionStore {
         var lullabyDirty = false
         var newlyWaitingSessions: [SessionRecord] = []
         var newlyCompletedSessions: [SessionRecord] = []
+        var internalCodexIdsToRemove = Set<String>()
 
         for index in sessions.indices {
             let record = sessions[index]
             guard let meta = metadataMap[record.id] else {
+                continue
+            }
+
+            if record.source == .codex,
+               !record.isTitleCustom,
+               record.titleSource != .custom,
+               ConversationTitleResolver.isCodexInternalPrompt(meta.title?.title) {
+                internalCodexIdsToRemove.insert(record.id)
                 continue
             }
 
@@ -2000,6 +2016,20 @@ final class SessionStore {
                     }
                 }
             }
+        }
+
+        if !internalCodexIdsToRemove.isEmpty {
+            sessions.removeAll { internalCodexIdsToRemove.contains($0.id) }
+            let validIds = activeSelectableSessionIds()
+            returnStack.prune(keeping: validIds)
+            if let activeId = activeFocusSessionId, internalCodexIdsToRemove.contains(activeId) {
+                activeFocusSessionId = nil
+            }
+            if let currentExpanded = expandedId, internalCodexIdsToRemove.contains(currentExpanded) {
+                expandedId = nil
+            }
+            didChange = true
+            lullabyDirty = true
         }
 
         if didChange {
@@ -2119,6 +2149,14 @@ final class SessionStore {
             sessions[index].isArchived = true
             sessions[index].status = .ended
             sessions[index].endedAt = sessions[index].endedAt ?? Date()
+        }
+
+        // Remove previously persisted Codex app-generated / memory consolidation background tasks.
+        sessions.removeAll { record in
+            record.source == .codex
+                && !record.isTitleCustom
+                && record.titleSource != .custom
+                && ConversationTitleResolver.isCodexInternalPrompt(record.title)
         }
 
         let validIds = activeSelectableSessionIds()

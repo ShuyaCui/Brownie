@@ -138,6 +138,7 @@ public struct CodexStateDBThread: Sendable, Equatable {
     public let attachedThreadParentId: String?
     public let title: ResolvedConversationTitle?
     public let isSubagent: Bool
+    public let isInternal: Bool
 
     public init(
         sessionId: String,
@@ -148,7 +149,8 @@ public struct CodexStateDBThread: Sendable, Equatable {
         threadSource: String? = nil,
         attachedThreadParentId: String? = nil,
         title: ResolvedConversationTitle? = nil,
-        isSubagent: Bool = false
+        isSubagent: Bool = false,
+        isInternal: Bool = false
     ) {
         self.sessionId = sessionId
         self.rolloutPath = rolloutPath
@@ -159,6 +161,7 @@ public struct CodexStateDBThread: Sendable, Equatable {
         self.attachedThreadParentId = attachedThreadParentId
         self.title = title
         self.isSubagent = isSubagent
+        self.isInternal = isInternal
     }
 }
 
@@ -384,7 +387,7 @@ public actor ConversationTitleResolver {
                 limit: limit
             )
             for thread in dbThreads {
-                if thread.isSubagent {
+                if thread.isSubagent || thread.isInternal {
                     skippedSubagentIds.insert(thread.sessionId)
                     if let rawPath = thread.rolloutPath?.trimmingCharacters(in: .whitespacesAndNewlines), !rawPath.isEmpty {
                         let resolvedURL = Self.resolveRolloutURL(rawPath, codexHomes: codexHomes, homeDirectory: homeDirectory)
@@ -430,7 +433,7 @@ public actor ConversationTitleResolver {
             guard let sessionId = meta.sessionId, !sessionId.isEmpty else {
                 continue
             }
-            if skippedSubagentIds.contains(sessionId) || meta.isSubagent {
+            if skippedSubagentIds.contains(sessionId) || meta.isSubagent || meta.isInternal {
                 skippedSubagentIds.insert(sessionId)
                 knownRolloutPaths.insert(stdPath)
                 continue
@@ -472,6 +475,11 @@ public actor ConversationTitleResolver {
                 resolvedTitle = dbTitle
             } else {
                 resolvedTitle = Self.parseCodexRolloutTitle(from: candidate.rolloutURL)
+            }
+
+            if Self.isCodexInternalPrompt(resolvedTitle?.title)
+                || (resolvedTitle == nil && Self.isCodexInternalRollout(at: candidate.rolloutURL)) {
+                continue
             }
 
             discovered.append(
@@ -1070,6 +1078,77 @@ public actor ConversationTitleResolver {
         return false
     }
 
+    public static func isCodexInternalPrompt(_ text: String?) -> Bool {
+        guard let text else { return false }
+        let quoteChars = CharacterSet(charactersIn: "\"'“”`")
+        let trimmed = text
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: quoteChars)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+
+        let normalized = trimmed
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+            .lowercased()
+
+        if normalized.hasPrefix("this is an app-generated request") {
+            return true
+        }
+        if normalized.contains("this is an app-generated request for a")
+            && normalized.contains("the user did not write") {
+            return true
+        }
+        if normalized.hasPrefix("consolidate the supplied rollout summari") {
+            return true
+        }
+        if normalized.hasPrefix("consolidate the following rollout summaries into memory_summary.md") {
+            return true
+        }
+        if normalized.contains("consolidate the supplied rollout summaries into memory_summary.md") {
+            return true
+        }
+        return false
+    }
+
+    public static func isCodexInternalRollout(
+        at fileURL: URL,
+        maxBytes: Int = 32_768
+    ) -> Bool {
+        guard let prefixData = readPrefix(of: fileURL, maxBytes: maxBytes) else {
+            return false
+        }
+        let text = String(decoding: prefixData, as: UTF8.self)
+        for rawLine in text.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty,
+                  let lineData = line.data(using: .utf8),
+                  let json = (try? JSONSerialization.jsonObject(with: lineData)) as? [String: Any],
+                  let entryType = json["type"] as? String,
+                  let payload = json["payload"] as? [String: Any] else {
+                continue
+            }
+
+            if entryType == "session_meta" {
+                if let rawName = firstNonEmptyString(in: payload, keys: ["thread_name", "title"]),
+                   isCodexInternalPrompt(rawName) {
+                    return true
+                }
+            } else if entryType == "event_msg",
+                      (payload["type"] as? String) == "user_message",
+                      let message = payload["message"] as? String {
+                return isCodexInternalPrompt(message)
+            } else if entryType == "response_item",
+                      (payload["type"] as? String) == "message",
+                      (payload["role"] as? String) == "user",
+                      let messageText = extractCodexMessageText(from: payload["content"]) {
+                return isCodexInternalPrompt(messageText)
+            }
+        }
+        return false
+    }
+
     public static func inspectCodexRolloutStatus(at fileURL: URL) -> CodexRolloutStatus? {
         let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path)
         let modDate = attrs?[.modificationDate] as? Date
@@ -1218,47 +1297,65 @@ public actor ConversationTitleResolver {
         return firstNonEmptyString(in: payload, keys: ["question", "reason", "message", "prompt"])
     }
 
-    private static func parseCodexRolloutMeta(from fileURL: URL) -> (sessionId: String?, cwd: String?, isSubagent: Bool) {
+    private static func parseCodexRolloutMeta(from fileURL: URL) -> (sessionId: String?, cwd: String?, isSubagent: Bool, isInternal: Bool) {
         var sessionId: String?
         var cwd: String?
         var isSubagent = false
+        var isInternal = false
 
         if let prefixData = readPrefix(of: fileURL, maxBytes: 32_768) {
             let text = String(decoding: prefixData, as: UTF8.self)
+            var didParseSessionMeta = false
             for rawLine in text.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
                 let line = rawLine.trimmingCharacters(in: .whitespaces)
                 guard !line.isEmpty,
                       let lineData = line.data(using: .utf8),
-                      let obj = (try? JSONSerialization.jsonObject(with: lineData)) as? [String: Any] else {
-                    continue
-                }
-                guard (obj["type"] as? String) == "session_meta",
+                      let obj = (try? JSONSerialization.jsonObject(with: lineData)) as? [String: Any],
+                      let entryType = obj["type"] as? String,
                       let payload = obj["payload"] as? [String: Any] else {
                     continue
                 }
-                sessionId = firstNonEmptyString(in: payload, keys: ["id", "session_id", "thread_id"])
-                cwd = firstNonEmptyString(in: payload, keys: ["cwd", "working_directory"])
-                let parentId = firstNonEmptyString(in: payload, keys: ["parent_thread_id", "parentThreadId", "attached_thread_parent_id"])
-                if parentId != nil {
-                    isSubagent = true
+                if entryType == "session_meta", !didParseSessionMeta {
+                    didParseSessionMeta = true
+                    sessionId = firstNonEmptyString(in: payload, keys: ["id", "session_id", "thread_id"])
+                    cwd = firstNonEmptyString(in: payload, keys: ["cwd", "working_directory"])
+                    let parentId = firstNonEmptyString(in: payload, keys: ["parent_thread_id", "parentThreadId", "attached_thread_parent_id"])
+                    if parentId != nil {
+                        isSubagent = true
+                    }
+                    if let sourceDict = payload["source"] as? [String: Any], sourceDict["subagent"] != nil {
+                        isSubagent = true
+                    } else if let sourceStr = payload["source"] as? String, sourceStr.lowercased().contains("subagent") {
+                        isSubagent = true
+                    }
+                    if let threadSourceStr = payload["thread_source"] as? String,
+                       threadSourceStr.lowercased().contains("subagent") {
+                        isSubagent = true
+                    }
+                    if let rawName = firstNonEmptyString(in: payload, keys: ["thread_name", "title"]),
+                       isCodexInternalPrompt(rawName) {
+                        isInternal = true
+                        break
+                    }
+                } else if entryType == "event_msg",
+                          (payload["type"] as? String) == "user_message",
+                          let message = payload["message"] as? String {
+                    isInternal = isCodexInternalPrompt(message)
+                    break
+                } else if entryType == "response_item",
+                          (payload["type"] as? String) == "message",
+                          (payload["role"] as? String) == "user",
+                          let messageText = extractCodexMessageText(from: payload["content"]) {
+                    isInternal = isCodexInternalPrompt(messageText)
+                    break
                 }
-                if let sourceDict = payload["source"] as? [String: Any], sourceDict["subagent"] != nil {
-                    isSubagent = true
-                } else if let sourceStr = payload["source"] as? String, sourceStr.lowercased().contains("subagent") {
-                    isSubagent = true
-                }
-                if let threadSourceStr = payload["thread_source"] as? String,
-                   threadSourceStr.lowercased().contains("subagent") {
-                    isSubagent = true
-                }
-                break
             }
         }
 
         if sessionId == nil {
             sessionId = extractTrailingUUID(fromFilename: fileURL.lastPathComponent)
         }
-        return (sessionId, cwd, isSubagent)
+        return (sessionId, cwd, isSubagent, isInternal)
     }
 
     private static func extractTrailingUUID(fromFilename filename: String) -> String? {
@@ -1973,6 +2070,16 @@ public actor ConversationTitleResolver {
                 threadSource: threadSource,
                 attachedThreadParentId: parentId
             )
+            let hasCustomUserName = name.map {
+                let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                return !trimmed.isEmpty && !isCodexInternalPrompt(trimmed)
+            } ?? false
+            let isInternal = !hasCustomUserName && (
+                isCodexInternalPrompt(name)
+                    || isCodexInternalPrompt(title)
+                    || isCodexInternalPrompt(preview)
+                    || isCodexInternalPrompt(firstMsg)
+            )
 
             return CodexStateDBThread(
                 sessionId: id,
@@ -1983,7 +2090,8 @@ public actor ConversationTitleResolver {
                 threadSource: threadSource,
                 attachedThreadParentId: parentId,
                 title: resolvedTitle,
-                isSubagent: subagent
+                isSubagent: subagent,
+                isInternal: isInternal
             )
         }
 

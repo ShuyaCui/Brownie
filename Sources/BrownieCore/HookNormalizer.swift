@@ -222,6 +222,17 @@ public enum HookNormalizer {
             in: json,
             keys: ["thread_name", "threadName", "conversation_title", "conversationTitle", "session_title", "sessionTitle", "title"]
         )
+        if ConversationTitleResolver.isCodexInternalPrompt(promptText)
+            || ConversationTitleResolver.isCodexInternalPrompt(conversationTitle) {
+            return nil
+        }
+        if promptText == nil,
+           (effectiveEvent == "Stop" || effectiveEvent == "SessionEnd" || effectiveEvent == "PostToolUse"),
+           let transcriptPath,
+           FileManager.default.fileExists(atPath: transcriptPath),
+           ConversationTitleResolver.isCodexInternalRollout(at: URL(fileURLWithPath: transcriptPath)) {
+            return nil
+        }
         let assistantSummary = firstNonEmptyString(
             in: json,
             keys: ["last_assistant_message", "last-assistant-message", "lastAssistantMessage", "summary", "message"]
