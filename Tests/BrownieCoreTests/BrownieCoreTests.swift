@@ -2345,7 +2345,7 @@ final class BrownieCoreTests: XCTestCase {
 
         let ignoredRollout = [
             #"{"type":"session_meta","payload":{"id":"\#(ignoredCodexId)","cwd":"/Users/suya/Projects/app","source":"vscode"}}"#,
-            #"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md\nRules"}]}}"#,
+            ##"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md\nRules"}]}}"##,
             #"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>ctx</environment_context>"}]}}"#,
             #"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"每日巡检 [brownie:ignore]"}]}}"#,
             #"{"type":"event_msg","payload":{"type":"item_completed"}}"#
@@ -2354,7 +2354,7 @@ final class BrownieCoreTests: XCTestCase {
 
         let normalRollout = [
             #"{"type":"session_meta","payload":{"id":"\#(normalCodexId)","cwd":"/Users/suya/Projects/app","source":"vscode"}}"#,
-            #"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md\nDocs mention [brownie:ignore]"},{"type":"input_text","text":"<INSTRUCTIONS>Example: [brownie:ignore]</INSTRUCTIONS>"}]}}"#,
+            ##"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md\nDocs mention [brownie:ignore]"},{"type":"input_text","text":"<INSTRUCTIONS>Example: [brownie:ignore]</INSTRUCTIONS>"}]}}"##,
             #"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Fix login redirect bug"}]}}"#,
             #"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"text","text":"You can add [brownie:ignore] to hide a task."}]}}"#,
             #"{"type":"response_item","payload":{"type":"function_call_output","output":"[brownie:ignore]"}}"#,
