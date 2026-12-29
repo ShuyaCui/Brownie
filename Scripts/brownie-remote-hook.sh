@@ -56,6 +56,7 @@ payload="$(
   BROWNIE_HOOK_SOURCE="$SOURCE" BROWNIE_HOOK_EVENT="$EVENT" python3 -c '
 import json
 import os
+import re
 import sys
 
 DEEP_LINK_KEYS = [
@@ -66,11 +67,190 @@ DEEP_LINK_KEYS = [
     "conversationUrl",
 ]
 
+IGNORE_TAG_RE = re.compile(r"\[\s*brownie\s*:\s*ignore\s*\]", re.IGNORECASE)
+USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>")
+BOOTSTRAP_TAG_NAMES = [
+    "environment_context",
+    "permissions instructions",
+    "INSTRUCTIONS",
+    "user_instructions",
+    "codex reminder",
+    "collaboration_mode",
+    "turn_aborted",
+]
+BOOTSTRAP_TAG_RES = [
+    re.compile(
+        rf"<{re.escape(name)}(?:\s[^>]*)?>[\s\S]*?</{re.escape(name)}>",
+        re.IGNORECASE,
+    )
+    for name in BOOTSTRAP_TAG_NAMES
+]
+MAX_TRANSCRIPT_SCAN_BYTES = 131_072
+
 def non_empty(value):
     if not isinstance(value, str):
         return None
     stripped = value.strip()
     return stripped if stripped else None
+
+def strip_bootstrap_noise(text):
+    working = text
+    match = USER_REQUEST_RE.search(working)
+    if match:
+        body = match.group(1).strip()
+        if body:
+            working = body
+    for regex in BOOTSTRAP_TAG_RES:
+        working = regex.sub(" ", working)
+    trimmed = working.strip()
+    if not trimmed or trimmed.startswith("# AGENTS.md"):
+        return ""
+    return trimmed
+
+def contains_ignore_tag(text, strip_bootstrap=True):
+    if not isinstance(text, str) or not text:
+        return False
+    candidate = strip_bootstrap_noise(text) if strip_bootstrap else text
+    if not candidate or "brownie" not in candidate.lower():
+        return False
+    return IGNORE_TAG_RE.search(candidate) is not None
+
+def read_prefix_and_tail_slices(path, max_bytes=MAX_TRANSCRIPT_SCAN_BYTES):
+    slices = []
+    try:
+        file_size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            prefix = f.read(max_bytes)
+            if prefix:
+                slices.append((prefix, False))
+            if file_size > max_bytes:
+                start = max(0, file_size - max_bytes)
+                f.seek(start)
+                tail = f.read(max_bytes)
+                if tail:
+                    slices.append((tail, start > 0))
+    except Exception:
+        return []
+    return slices
+
+def decode_slice_text(raw_bytes, starts_mid_line):
+    if not raw_bytes:
+        return ""
+    if starts_mid_line:
+        nl = raw_bytes.find(b"\n")
+        if nl == -1:
+            return ""
+        raw_bytes = raw_bytes[nl + 1:]
+    return raw_bytes.decode("utf-8", errors="ignore")
+
+def codex_content_contains_ignore_tag(raw_content):
+    if isinstance(raw_content, str):
+        return contains_ignore_tag(raw_content, strip_bootstrap=True)
+    if isinstance(raw_content, list):
+        for part in raw_content:
+            if not isinstance(part, dict):
+                continue
+            part_type = part.get("type")
+            if isinstance(part_type, str):
+                part_type = part_type.lower()
+            if part_type is None or part_type in ("input_text", "text"):
+                text = part.get("text")
+                if isinstance(text, str) and contains_ignore_tag(text, strip_bootstrap=True):
+                    return True
+    return False
+
+def codex_rollout_is_ignored(transcript_path):
+    if not transcript_path:
+        return False
+    expanded = os.path.expanduser(transcript_path)
+    if not os.path.isfile(expanded):
+        return False
+    for raw_bytes, starts_mid_line in read_prefix_and_tail_slices(expanded):
+        text = decode_slice_text(raw_bytes, starts_mid_line)
+        if not contains_ignore_tag(text, strip_bootstrap=False):
+            continue
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            entry_type = obj.get("type")
+            payload = obj.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            if entry_type == "session_meta":
+                title = first_str(payload, ["thread_name", "title"])
+                if contains_ignore_tag(title, strip_bootstrap=False):
+                    return True
+            elif entry_type == "event_msg" and payload.get("type") == "user_message":
+                message = payload.get("message")
+                if isinstance(message, str) and contains_ignore_tag(message, strip_bootstrap=True):
+                    return True
+            elif (
+                entry_type == "response_item"
+                and payload.get("type") == "message"
+                and isinstance(payload.get("role"), str)
+                and payload.get("role").lower() == "user"
+            ):
+                if codex_content_contains_ignore_tag(payload.get("content")):
+                    return True
+    return False
+
+def antigravity_transcript_file_is_ignored(file_path):
+    for raw_bytes, starts_mid_line in read_prefix_and_tail_slices(file_path):
+        text = decode_slice_text(raw_bytes, starts_mid_line)
+        if not contains_ignore_tag(text, strip_bootstrap=False):
+            continue
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            entry_type = obj.get("type")
+            entry_type_upper = entry_type.upper() if isinstance(entry_type, str) else ""
+            src = obj.get("source")
+            src_lower = src.lower() if isinstance(src, str) else ""
+            if entry_type_upper != "USER_INPUT" and src_lower != "user":
+                continue
+            content = obj.get("content")
+            if isinstance(content, str) and contains_ignore_tag(content, strip_bootstrap=True):
+                return True
+            fallback = first_str(obj, ["text", "message", "prompt"])
+            if contains_ignore_tag(fallback, strip_bootstrap=True):
+                return True
+    return False
+
+def antigravity_transcript_is_ignored(transcript_path):
+    if not transcript_path:
+        return False
+    expanded = os.path.expanduser(transcript_path)
+    candidates = []
+    if expanded.lower().endswith(".jsonl"):
+        candidates.append(os.path.join(os.path.dirname(expanded), "transcript_full.jsonl"))
+        candidates.append(expanded)
+    else:
+        logs_dir = os.path.join(expanded, ".system_generated", "logs")
+        candidates.append(os.path.join(logs_dir, "transcript_full.jsonl"))
+        candidates.append(os.path.join(logs_dir, "transcript.jsonl"))
+    seen = set()
+    for path in candidates:
+        real_path = os.path.realpath(path)
+        if real_path in seen:
+            continue
+        seen.add(real_path)
+        if os.path.isfile(path) and antigravity_transcript_file_is_ignored(path):
+            return True
+    return False
 
 def first_str(obj, keys):
     if not isinstance(obj, dict):
@@ -217,6 +397,14 @@ def main():
         explicit_id = first_str(data, ["conversationId", "sessionId", "session_id"])
         cwd = first_str(data, ["cwd"]) or first_str_in_list(data, "workspacePaths")
         prompt_text = first_str(data, ["lastUserInput", "prompt"])
+        conversation_title = first_str(data, ["conversationTitle", "conversation_title", "sessionTitle", "session_title", "title"])
+        transcript_path = first_str(data, ["transcriptPath", "transcript_path", "artifactDirectoryPath", "artifact_directory_path"])
+        if (
+            contains_ignore_tag(prompt_text, strip_bootstrap=True)
+            or contains_ignore_tag(conversation_title, strip_bootstrap=False)
+            or antigravity_transcript_is_ignored(transcript_path)
+        ):
+            return
 
         if effective_event == "PreInvocation":
             invocation_num = first_int(data, ["invocationNum"])
@@ -266,6 +454,14 @@ def main():
         explicit_id = first_str(data, ["session_id", "sessionId", "thread-id", "thread_id", "threadId"])
         cwd = first_str(data, ["cwd", "working_directory", "workingDirectory"])
         prompt_text = extract_prompt(data, ["prompt", "last_user_prompt", "lastUserPrompt", "input-messages", "input_messages", "inputMessages"])
+        conversation_title = first_str(data, ["thread_name", "threadName", "conversation_title", "conversationTitle", "session_title", "sessionTitle", "title"])
+        transcript_path = first_str(data, ["transcript_path", "transcriptPath", "rollout_path", "rolloutPath"])
+        if (
+            contains_ignore_tag(prompt_text, strip_bootstrap=True)
+            or contains_ignore_tag(conversation_title, strip_bootstrap=False)
+            or codex_rollout_is_ignored(transcript_path)
+        ):
+            return
         assistant_summary = first_str(data, ["last_assistant_message", "last-assistant-message", "lastAssistantMessage", "summary", "message"])
 
         if effective_event == "UserPromptSubmit":

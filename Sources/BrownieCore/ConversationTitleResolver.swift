@@ -37,32 +37,38 @@ public struct DiscoveredAntigravityThread: Sendable, Equatable {
     public let cwd: String?
     public let updatedAt: Date
     public let runtimeState: AntigravityRuntimeState
+    public let isIgnored: Bool
 
     public init(
         sessionId: String,
         title: ResolvedConversationTitle? = nil,
         cwd: String? = nil,
         updatedAt: Date,
-        runtimeState: AntigravityRuntimeState
+        runtimeState: AntigravityRuntimeState,
+        isIgnored: Bool = false
     ) {
         self.sessionId = sessionId
         self.title = title
         self.cwd = cwd
         self.updatedAt = updatedAt
         self.runtimeState = runtimeState
+        self.isIgnored = isIgnored
     }
 }
 
 public struct ResolvedConversationMetadata: Sendable, Equatable {
     public let title: ResolvedConversationTitle?
     public let antigravityRuntimeState: AntigravityRuntimeState?
+    public let isIgnored: Bool
 
     public init(
         title: ResolvedConversationTitle? = nil,
-        antigravityRuntimeState: AntigravityRuntimeState? = nil
+        antigravityRuntimeState: AntigravityRuntimeState? = nil,
+        isIgnored: Bool = false
     ) {
         self.title = title
         self.antigravityRuntimeState = antigravityRuntimeState
+        self.isIgnored = isIgnored
     }
 }
 
@@ -139,6 +145,7 @@ public struct CodexStateDBThread: Sendable, Equatable {
     public let title: ResolvedConversationTitle?
     public let isSubagent: Bool
     public let isInternal: Bool
+    public let isIgnored: Bool
 
     public init(
         sessionId: String,
@@ -150,7 +157,8 @@ public struct CodexStateDBThread: Sendable, Equatable {
         attachedThreadParentId: String? = nil,
         title: ResolvedConversationTitle? = nil,
         isSubagent: Bool = false,
-        isInternal: Bool = false
+        isInternal: Bool = false,
+        isIgnored: Bool = false
     ) {
         self.sessionId = sessionId
         self.rolloutPath = rolloutPath
@@ -162,6 +170,7 @@ public struct CodexStateDBThread: Sendable, Equatable {
         self.title = title
         self.isSubagent = isSubagent
         self.isInternal = isInternal
+        self.isIgnored = isIgnored
     }
 }
 
@@ -180,10 +189,19 @@ public actor ConversationTitleResolver {
         let status: CodexRolloutStatus?
     }
 
+    private struct FileIgnoreCacheEntry {
+        let modificationDate: Date?
+        let fileSize: UInt64
+        let fileNumber: UInt64?
+        let isIgnored: Bool
+    }
+
     private let homeDirectory: URL
     private let environment: [String: String]
     private var sessionIndexCache: [String: SessionIndexCacheEntry] = [:]
     private var rolloutStatusCache: [String: RolloutStatusCacheEntry] = [:]
+    private var codexRolloutIgnoreCache: [String: FileIgnoreCacheEntry] = [:]
+    private var antigravityTranscriptIgnoreCache: [String: FileIgnoreCacheEntry] = [:]
 
     public init(
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
@@ -214,7 +232,13 @@ public actor ConversationTitleResolver {
     }
 
     public func resolveMetadata(_ request: TitleLookupRequest) -> ResolvedConversationMetadata {
+        if isSessionIgnored(request) {
+            return ResolvedConversationMetadata(title: nil, antigravityRuntimeState: nil, isIgnored: true)
+        }
         let title = resolve(request)
+        if BrownieIgnoreTag.matches(title?.title, stripBootstrap: false) {
+            return ResolvedConversationMetadata(title: nil, antigravityRuntimeState: nil, isIgnored: true)
+        }
         #if canImport(SQLite3)
         let runtimeState: AntigravityRuntimeState? = {
             guard request.source == .antigravity else { return nil }
@@ -234,7 +258,7 @@ public actor ConversationTitleResolver {
         #else
         let runtimeState: AntigravityRuntimeState? = nil
         #endif
-        return ResolvedConversationMetadata(title: title, antigravityRuntimeState: runtimeState)
+        return ResolvedConversationMetadata(title: title, antigravityRuntimeState: runtimeState, isIgnored: false)
     }
 
     public func resolveMetadataBatch(_ requests: [TitleLookupRequest]) -> [String: ResolvedConversationMetadata] {
@@ -242,11 +266,106 @@ public actor ConversationTitleResolver {
         results.reserveCapacity(requests.count)
         for request in requests {
             let meta = resolveMetadata(request)
-            if meta.title != nil || meta.antigravityRuntimeState != nil {
+            if meta.title != nil || meta.antigravityRuntimeState != nil || meta.isIgnored {
                 results[request.sessionId] = meta
             }
         }
         return results
+    }
+
+    private func isSessionIgnored(_ request: TitleLookupRequest) -> Bool {
+        let fm = FileManager.default
+        switch request.source {
+        case .codex:
+            let codexHomes = Self.resolveCodexHomes(
+                transcriptPath: request.transcriptPath,
+                environment: environment,
+                homeDirectory: homeDirectory
+            )
+            for home in codexHomes {
+                let indexURL = home.appendingPathComponent("session_index.jsonl")
+                if let indexMap = loadCodexSessionIndex(at: indexURL),
+                   let name = indexMap[request.sessionId],
+                   BrownieIgnoreTag.matches(name, stripBootstrap: false) {
+                    return true
+                }
+            }
+            #if canImport(SQLite3)
+            let dbURLs = Self.discoverCodexStateDatabases(
+                codexHomes: codexHomes,
+                environment: environment,
+                homeDirectory: homeDirectory
+            )
+            for dbURL in dbURLs {
+                if let info = Self.queryCodexStateDatabaseIgnoreInfo(at: dbURL, sessionId: request.sessionId) {
+                    if info.isIgnored {
+                        return true
+                    }
+                    if let rawPath = info.rolloutPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !rawPath.isEmpty {
+                        let rolloutURL = Self.resolveRolloutURL(
+                            rawPath,
+                            codexHomes: codexHomes,
+                            homeDirectory: homeDirectory
+                        )
+                        if fm.fileExists(atPath: rolloutURL.path),
+                           cachedCodexRolloutIgnored(at: rolloutURL) {
+                            return true
+                        }
+                    }
+                }
+            }
+            #endif
+            if let rawTranscript = request.transcriptPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawTranscript.isEmpty {
+                let expanded = Self.expandTilde(rawTranscript, homeDirectory: homeDirectory)
+                let rolloutURL = URL(fileURLWithPath: expanded)
+                if fm.fileExists(atPath: rolloutURL.path),
+                   cachedCodexRolloutIgnored(at: rolloutURL) {
+                    return true
+                }
+            }
+            return false
+
+        case .antigravity:
+            let dataDirs = Self.resolveAntigravityDataDirs(
+                transcriptPath: request.transcriptPath,
+                environment: environment,
+                homeDirectory: homeDirectory
+            )
+            if Self.isSafeSinglePathComponent(request.sessionId) {
+                for dir in dataDirs {
+                    let pbtxtURL = dir
+                        .appendingPathComponent("annotations", isDirectory: true)
+                        .appendingPathComponent("\(request.sessionId).pbtxt")
+                    if let data = try? Data(contentsOf: pbtxtURL),
+                       let content = String(data: data, encoding: .utf8),
+                       let pbtxtTitle = Self.parsePbtxtTitle(from: content),
+                       BrownieIgnoreTag.matches(pbtxtTitle, stripBootstrap: false) {
+                        return true
+                    }
+                }
+            }
+            #if canImport(SQLite3)
+            for dir in dataDirs {
+                let dbURL = dir.appendingPathComponent("conversation_summaries.db")
+                if Self.queryAntigravitySummariesDatabaseIsIgnored(at: dbURL, conversationId: request.sessionId) {
+                    return true
+                }
+            }
+            #endif
+            for candidateURL in Self.antigravityTranscriptCandidates(
+                sessionId: request.sessionId,
+                transcriptPath: request.transcriptPath,
+                dataDirs: dataDirs,
+                homeDirectory: homeDirectory
+            ) {
+                if cachedAntigravityTranscriptIgnored(at: candidateURL) {
+                    return true
+                }
+            }
+            return false
+        }
     }
 
     public func discoverActiveAntigravityThreads(
@@ -262,6 +381,7 @@ public actor ConversationTitleResolver {
         )
 
         var bestById: [String: (thread: DiscoveredAntigravityThread, dataDir: URL)] = [:]
+        var ignoredIds = Set<String>()
 
         func stateRank(_ state: AntigravityRuntimeState) -> Int {
             switch state {
@@ -282,6 +402,14 @@ public actor ConversationTitleResolver {
                 limit: limit
             )
             for thread in threads {
+                if thread.isIgnored {
+                    ignoredIds.insert(thread.sessionId)
+                    bestById.removeValue(forKey: thread.sessionId)
+                    continue
+                }
+                if ignoredIds.contains(thread.sessionId) {
+                    continue
+                }
                 if let existing = bestById[thread.sessionId] {
                     let newRank = stateRank(thread.runtimeState)
                     let oldRank = stateRank(existing.thread.runtimeState)
@@ -306,6 +434,9 @@ public actor ConversationTitleResolver {
             if thread.runtimeState == .idle && !isTracked {
                 continue
             }
+            if BrownieIgnoreTag.matches(thread.title?.title, stripBootstrap: false) {
+                continue
+            }
 
             if Self.isSafeSinglePathComponent(thread.sessionId) {
                 let pbtxtURL = entry.dataDir
@@ -314,6 +445,9 @@ public actor ConversationTitleResolver {
                 if let data = try? Data(contentsOf: pbtxtURL),
                    let content = String(data: data, encoding: .utf8),
                    let pbtxtTitle = Self.parsePbtxtTitle(from: content) {
+                    if BrownieIgnoreTag.matches(pbtxtTitle, stripBootstrap: false) {
+                        continue
+                    }
                     thread = DiscoveredAntigravityThread(
                         sessionId: thread.sessionId,
                         title: ResolvedConversationTitle(title: pbtxtTitle, source: .canonical),
@@ -322,6 +456,16 @@ public actor ConversationTitleResolver {
                         runtimeState: thread.runtimeState
                     )
                 }
+            }
+
+            let transcriptCandidates = Self.antigravityTranscriptCandidates(
+                sessionId: thread.sessionId,
+                transcriptPath: nil,
+                dataDirs: [entry.dataDir],
+                homeDirectory: homeDirectory
+            )
+            if transcriptCandidates.contains(where: { cachedAntigravityTranscriptIgnored(at: $0) }) {
+                continue
             }
 
             results.append(thread)
@@ -387,7 +531,7 @@ public actor ConversationTitleResolver {
                 limit: limit
             )
             for thread in dbThreads {
-                if thread.isSubagent || thread.isInternal {
+                if thread.isSubagent || thread.isInternal || thread.isIgnored {
                     skippedSubagentIds.insert(thread.sessionId)
                     if let rawPath = thread.rolloutPath?.trimmingCharacters(in: .whitespacesAndNewlines), !rawPath.isEmpty {
                         let resolvedURL = Self.resolveRolloutURL(rawPath, codexHomes: codexHomes, homeDirectory: homeDirectory)
@@ -433,7 +577,7 @@ public actor ConversationTitleResolver {
             guard let sessionId = meta.sessionId, !sessionId.isEmpty else {
                 continue
             }
-            if skippedSubagentIds.contains(sessionId) || meta.isSubagent || meta.isInternal {
+            if skippedSubagentIds.contains(sessionId) || meta.isSubagent || meta.isInternal || meta.isIgnored {
                 skippedSubagentIds.insert(sessionId)
                 knownRolloutPaths.insert(stdPath)
                 continue
@@ -467,6 +611,9 @@ public actor ConversationTitleResolver {
             if rolloutStatus.state == .idle && !isTracked {
                 continue
             }
+            if cachedCodexRolloutIgnored(at: candidate.rolloutURL) {
+                continue
+            }
 
             let resolvedTitle: ResolvedConversationTitle?
             if let indexed = sessionIndexTitles[candidate.sessionId] {
@@ -477,7 +624,8 @@ public actor ConversationTitleResolver {
                 resolvedTitle = Self.parseCodexRolloutTitle(from: candidate.rolloutURL)
             }
 
-            if Self.isCodexInternalPrompt(resolvedTitle?.title)
+            if BrownieIgnoreTag.matches(resolvedTitle?.title, stripBootstrap: false)
+                || Self.isCodexInternalPrompt(resolvedTitle?.title)
                 || (resolvedTitle == nil && Self.isCodexInternalRollout(at: candidate.rolloutURL)) {
                 continue
             }
@@ -533,6 +681,66 @@ public actor ConversationTitleResolver {
             fileSize: fileSize,
             fileNumber: fileNumber,
             status: computed
+        )
+        return computed
+    }
+
+    private func cachedCodexRolloutIgnored(at fileURL: URL) -> Bool {
+        let path = fileURL.path
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: path),
+              let attrs = try? fm.attributesOfItem(atPath: path) else {
+            codexRolloutIgnoreCache.removeValue(forKey: path)
+            return false
+        }
+
+        let modDate = attrs[.modificationDate] as? Date
+        let fileSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        let fileNumber = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value
+
+        if let cached = codexRolloutIgnoreCache[path],
+           cached.modificationDate == modDate,
+           cached.fileSize == fileSize,
+           cached.fileNumber == fileNumber {
+            return cached.isIgnored
+        }
+
+        let computed = Self.isCodexIgnoredRollout(at: fileURL)
+        codexRolloutIgnoreCache[path] = FileIgnoreCacheEntry(
+            modificationDate: modDate,
+            fileSize: fileSize,
+            fileNumber: fileNumber,
+            isIgnored: computed
+        )
+        return computed
+    }
+
+    private func cachedAntigravityTranscriptIgnored(at fileURL: URL) -> Bool {
+        let path = fileURL.path
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: path),
+              let attrs = try? fm.attributesOfItem(atPath: path) else {
+            antigravityTranscriptIgnoreCache.removeValue(forKey: path)
+            return false
+        }
+
+        let modDate = attrs[.modificationDate] as? Date
+        let fileSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        let fileNumber = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value
+
+        if let cached = antigravityTranscriptIgnoreCache[path],
+           cached.modificationDate == modDate,
+           cached.fileSize == fileSize,
+           cached.fileNumber == fileNumber {
+            return cached.isIgnored
+        }
+
+        let computed = Self.isAntigravityIgnoredTranscriptFile(at: fileURL)
+        antigravityTranscriptIgnoreCache[path] = FileIgnoreCacheEntry(
+            modificationDate: modDate,
+            fileSize: fileSize,
+            fileNumber: fileNumber,
+            isIgnored: computed
         )
         return computed
     }
@@ -1149,6 +1357,193 @@ public actor ConversationTitleResolver {
         return false
     }
 
+    public static func isCodexIgnoredRollout(
+        at fileURL: URL,
+        maxBytes: Int = 131_072
+    ) -> Bool {
+        if let prefixData = readPrefix(of: fileURL, maxBytes: maxBytes),
+           codexRolloutDataContainsIgnoreTag(prefixData, startsMidLine: false) {
+            return true
+        }
+        if let tail = readTail(of: fileURL, maxBytes: maxBytes),
+           tail.fileSize > UInt64(maxBytes),
+           codexRolloutDataContainsIgnoreTag(tail.data, startsMidLine: tail.startsMidLine) {
+            return true
+        }
+        return false
+    }
+
+    private static func codexRolloutDataContainsIgnoreTag(
+        _ data: Data,
+        startsMidLine: Bool
+    ) -> Bool {
+        guard !data.isEmpty else {
+            return false
+        }
+
+        let slice: Data
+        if startsMidLine {
+            guard let newlineIndex = data.firstIndex(of: 0x0A) else {
+                return false
+            }
+            let afterNewline = data.index(after: newlineIndex)
+            slice = data[afterNewline...]
+        } else {
+            slice = data
+        }
+
+        let text = String(decoding: slice, as: UTF8.self)
+        guard BrownieIgnoreTag.matches(text, stripBootstrap: false) else {
+            return false
+        }
+
+        for rawLine in text.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty,
+                  let lineData = line.data(using: .utf8),
+                  let obj = (try? JSONSerialization.jsonObject(with: lineData)) as? [String: Any],
+                  let entryType = obj["type"] as? String,
+                  let payload = obj["payload"] as? [String: Any] else {
+                continue
+            }
+
+            if entryType == "session_meta" {
+                if let rawName = firstNonEmptyString(in: payload, keys: ["thread_name", "title"]),
+                   BrownieIgnoreTag.matches(rawName, stripBootstrap: false) {
+                    return true
+                }
+            } else if entryType == "event_msg",
+                      (payload["type"] as? String) == "user_message",
+                      let message = payload["message"] as? String,
+                      BrownieIgnoreTag.matches(message, stripBootstrap: true) {
+                return true
+            } else if entryType == "response_item",
+                      (payload["type"] as? String) == "message",
+                      (payload["role"] as? String)?.lowercased() == "user",
+                      codexMessageContentContainsIgnoreTag(payload["content"]) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func codexMessageContentContainsIgnoreTag(_ rawContent: Any?) -> Bool {
+        if let text = rawContent as? String {
+            return BrownieIgnoreTag.matches(text, stripBootstrap: true)
+        }
+        if let parts = rawContent as? [Any] {
+            for part in parts {
+                guard let dict = part as? [String: Any] else { continue }
+                let partType = (dict["type"] as? String)?.lowercased()
+                if partType == nil || partType == "input_text" || partType == "text" {
+                    if let text = dict["text"] as? String,
+                       BrownieIgnoreTag.matches(text, stripBootstrap: true) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    public static func isAntigravityIgnoredTranscriptFile(
+        at fileURL: URL,
+        maxBytes: Int = 131_072
+    ) -> Bool {
+        if let prefixData = readPrefix(of: fileURL, maxBytes: maxBytes),
+           antigravityTranscriptDataContainsIgnoreTag(prefixData, startsMidLine: false) {
+            return true
+        }
+        if let tail = readTail(of: fileURL, maxBytes: maxBytes),
+           tail.fileSize > UInt64(maxBytes),
+           antigravityTranscriptDataContainsIgnoreTag(tail.data, startsMidLine: tail.startsMidLine) {
+            return true
+        }
+        return false
+    }
+
+    private static func antigravityTranscriptDataContainsIgnoreTag(
+        _ data: Data,
+        startsMidLine: Bool
+    ) -> Bool {
+        guard !data.isEmpty else {
+            return false
+        }
+
+        let slice: Data
+        if startsMidLine {
+            guard let newlineIndex = data.firstIndex(of: 0x0A) else {
+                return false
+            }
+            let afterNewline = data.index(after: newlineIndex)
+            slice = data[afterNewline...]
+        } else {
+            slice = data
+        }
+
+        let text = String(decoding: slice, as: UTF8.self)
+        guard BrownieIgnoreTag.matches(text, stripBootstrap: false) else {
+            return false
+        }
+
+        for rawLine in text.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty,
+                  let lineData = line.data(using: .utf8),
+                  let json = (try? JSONSerialization.jsonObject(with: lineData)) as? [String: Any] else {
+                continue
+            }
+
+            let entryType = (json["type"] as? String)?.uppercased()
+            let source = (json["source"] as? String)?.lowercased()
+            guard entryType == "USER_INPUT" || source == "user" else {
+                continue
+            }
+            if let content = json["content"] as? String,
+               BrownieIgnoreTag.matches(content, stripBootstrap: true) {
+                return true
+            }
+            if let fallback = firstNonEmptyString(in: json, keys: ["text", "message", "prompt"]),
+               BrownieIgnoreTag.matches(fallback, stripBootstrap: true) {
+                return true
+            }
+        }
+        return false
+    }
+
+    public static func isAntigravityIgnoredTranscript(transcriptPath: String) -> Bool {
+        let trimmed = transcriptPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return false
+        }
+        let expanded = expandTilde(trimmed, homeDirectory: FileManager.default.homeDirectoryForCurrentUser)
+        let url = URL(fileURLWithPath: expanded)
+        var candidates: [URL] = []
+        if url.pathExtension.lowercased() == "jsonl" {
+            let siblingFull = url.deletingLastPathComponent().appendingPathComponent("transcript_full.jsonl")
+            candidates.append(siblingFull)
+            candidates.append(url)
+        } else {
+            let logsDir = url
+                .appendingPathComponent(".system_generated", isDirectory: true)
+                .appendingPathComponent("logs", isDirectory: true)
+            candidates.append(logsDir.appendingPathComponent("transcript_full.jsonl"))
+            candidates.append(logsDir.appendingPathComponent("transcript.jsonl"))
+        }
+
+        let fm = FileManager.default
+        var seen = Set<String>()
+        for candidate in candidates {
+            let key = candidate.standardizedFileURL.path
+            if seen.insert(key).inserted && fm.fileExists(atPath: candidate.path) {
+                if isAntigravityIgnoredTranscriptFile(at: candidate) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     public static func inspectCodexRolloutStatus(at fileURL: URL) -> CodexRolloutStatus? {
         let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path)
         let modDate = attrs?[.modificationDate] as? Date
@@ -1297,15 +1692,17 @@ public actor ConversationTitleResolver {
         return firstNonEmptyString(in: payload, keys: ["question", "reason", "message", "prompt"])
     }
 
-    private static func parseCodexRolloutMeta(from fileURL: URL) -> (sessionId: String?, cwd: String?, isSubagent: Bool, isInternal: Bool) {
+    private static func parseCodexRolloutMeta(from fileURL: URL) -> (sessionId: String?, cwd: String?, isSubagent: Bool, isInternal: Bool, isIgnored: Bool) {
         var sessionId: String?
         var cwd: String?
         var isSubagent = false
         var isInternal = false
+        var isIgnored = false
 
-        if let prefixData = readPrefix(of: fileURL, maxBytes: 32_768) {
+        if let prefixData = readPrefix(of: fileURL, maxBytes: 131_072) {
             let text = String(decoding: prefixData, as: UTF8.self)
             var didParseSessionMeta = false
+            var checkedFirstUserMessageForInternal = false
             for rawLine in text.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
                 let line = rawLine.trimmingCharacters(in: .whitespaces)
                 guard !line.isEmpty,
@@ -1332,21 +1729,46 @@ public actor ConversationTitleResolver {
                        threadSourceStr.lowercased().contains("subagent") {
                         isSubagent = true
                     }
-                    if let rawName = firstNonEmptyString(in: payload, keys: ["thread_name", "title"]),
-                       isCodexInternalPrompt(rawName) {
-                        isInternal = true
-                        break
+                    if let rawName = firstNonEmptyString(in: payload, keys: ["thread_name", "title"]) {
+                        if isCodexInternalPrompt(rawName) {
+                            isInternal = true
+                        }
+                        if BrownieIgnoreTag.matches(rawName, stripBootstrap: false) {
+                            isIgnored = true
+                        }
                     }
                 } else if entryType == "event_msg",
                           (payload["type"] as? String) == "user_message",
                           let message = payload["message"] as? String {
-                    isInternal = isCodexInternalPrompt(message)
-                    break
+                    if !checkedFirstUserMessageForInternal {
+                        if isCodexInternalPrompt(message) {
+                            isInternal = true
+                            checkedFirstUserMessageForInternal = true
+                        } else if !TaskTitleExtractor.stripBootstrapNoise(from: message).isEmpty {
+                            checkedFirstUserMessageForInternal = true
+                        }
+                    }
+                    if BrownieIgnoreTag.matches(message, stripBootstrap: true) {
+                        isIgnored = true
+                    }
                 } else if entryType == "response_item",
                           (payload["type"] as? String) == "message",
-                          (payload["role"] as? String) == "user",
-                          let messageText = extractCodexMessageText(from: payload["content"]) {
-                    isInternal = isCodexInternalPrompt(messageText)
+                          (payload["role"] as? String)?.lowercased() == "user" {
+                    if !checkedFirstUserMessageForInternal,
+                       let messageText = extractCodexMessageText(from: payload["content"]) {
+                        if isCodexInternalPrompt(messageText) {
+                            isInternal = true
+                            checkedFirstUserMessageForInternal = true
+                        } else if !TaskTitleExtractor.stripBootstrapNoise(from: messageText).isEmpty {
+                            checkedFirstUserMessageForInternal = true
+                        }
+                    }
+                    if codexMessageContentContainsIgnoreTag(payload["content"]) {
+                        isIgnored = true
+                    }
+                }
+
+                if didParseSessionMeta && (isSubagent || isInternal || isIgnored) {
                     break
                 }
             }
@@ -1355,7 +1777,7 @@ public actor ConversationTitleResolver {
         if sessionId == nil {
             sessionId = extractTrailingUUID(fromFilename: fileURL.lastPathComponent)
         }
-        return (sessionId, cwd, isSubagent, isInternal)
+        return (sessionId, cwd, isSubagent, isInternal, isIgnored)
     }
 
     private static func extractTrailingUUID(fromFilename filename: String) -> String? {
@@ -1988,6 +2410,53 @@ public actor ConversationTitleResolver {
         return resolveCodexDBTitle(name: name, title: title, preview: preview, firstUserMessage: firstMsg)
     }
 
+    public static func queryCodexStateDatabaseIgnoreInfo(
+        at dbURL: URL,
+        sessionId: String
+    ) -> (isIgnored: Bool, rolloutPath: String?)? {
+        guard let db = openReadOnlySQLite(at: dbURL) else {
+            return nil
+        }
+        defer { sqlite3_close(db) }
+
+        let available = tableColumns(in: db, table: "threads")
+        guard available.contains("id") else {
+            return nil
+        }
+
+        let desired = ["name", "title", "preview", "first_user_message", "rollout_path"]
+        let selected = desired.filter { available.contains($0) }
+        guard !selected.isEmpty else {
+            return nil
+        }
+
+        let indexByCol = Dictionary(uniqueKeysWithValues: selected.enumerated().map { ($0.element, Int32($0.offset)) })
+        let sql = "SELECT \(selected.joined(separator: ", ")) FROM threads WHERE id = ? LIMIT 1;"
+
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let prepared = stmt else {
+            if let stmt { sqlite3_finalize(stmt) }
+            return nil
+        }
+        defer { sqlite3_finalize(prepared) }
+
+        sqlite3_bind_text(prepared, 1, sessionId, -1, sqliteTransient)
+        guard sqlite3_step(prepared) == SQLITE_ROW else {
+            return nil
+        }
+
+        let name = indexByCol["name"].flatMap { columnString(prepared, index: $0) }
+        let title = indexByCol["title"].flatMap { columnString(prepared, index: $0) }
+        let preview = indexByCol["preview"].flatMap { columnString(prepared, index: $0) }
+        let firstMsg = indexByCol["first_user_message"].flatMap { columnString(prepared, index: $0) }
+        let rolloutPath = indexByCol["rollout_path"].flatMap { columnString(prepared, index: $0) }
+        let isIgnored = BrownieIgnoreTag.matches(name, stripBootstrap: false)
+            || BrownieIgnoreTag.matches(title, stripBootstrap: false)
+            || BrownieIgnoreTag.matches(preview, stripBootstrap: true)
+            || BrownieIgnoreTag.matches(firstMsg, stripBootstrap: true)
+        return (isIgnored: isIgnored, rolloutPath: rolloutPath)
+    }
+
     public static func queryRecentCodexThreads(
         at dbURL: URL,
         trackedSessionIds: Set<String> = [],
@@ -2080,6 +2549,10 @@ public actor ConversationTitleResolver {
                     || isCodexInternalPrompt(preview)
                     || isCodexInternalPrompt(firstMsg)
             )
+            let isIgnored = BrownieIgnoreTag.matches(name, stripBootstrap: false)
+                || BrownieIgnoreTag.matches(title, stripBootstrap: false)
+                || BrownieIgnoreTag.matches(preview, stripBootstrap: true)
+                || BrownieIgnoreTag.matches(firstMsg, stripBootstrap: true)
 
             return CodexStateDBThread(
                 sessionId: id,
@@ -2091,7 +2564,8 @@ public actor ConversationTitleResolver {
                 attachedThreadParentId: parentId,
                 title: resolvedTitle,
                 isSubagent: subagent,
-                isInternal: isInternal
+                isInternal: isInternal,
+                isIgnored: isIgnored
             )
         }
 
@@ -2163,6 +2637,44 @@ public actor ConversationTitleResolver {
         }
 
         return nil
+    }
+
+    public static func queryAntigravitySummariesDatabaseIsIgnored(at dbURL: URL, conversationId: String) -> Bool {
+        guard let db = openReadOnlySQLite(at: dbURL) else {
+            return false
+        }
+        defer { sqlite3_close(db) }
+
+        let available = tableColumns(in: db, table: "conversation_summaries")
+        guard available.contains("conversation_id") else {
+            return false
+        }
+
+        let desired = ["title", "preview"]
+        let selected = desired.filter { available.contains($0) }
+        guard !selected.isEmpty else {
+            return false
+        }
+
+        let indexByCol = Dictionary(uniqueKeysWithValues: selected.enumerated().map { ($0.element, Int32($0.offset)) })
+        let sql = "SELECT \(selected.joined(separator: ", ")) FROM conversation_summaries WHERE conversation_id = ? LIMIT 1;"
+
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let prepared = stmt else {
+            if let stmt { sqlite3_finalize(stmt) }
+            return false
+        }
+        defer { sqlite3_finalize(prepared) }
+
+        sqlite3_bind_text(prepared, 1, conversationId, -1, sqliteTransient)
+        guard sqlite3_step(prepared) == SQLITE_ROW else {
+            return false
+        }
+
+        let rawTitle = indexByCol["title"].flatMap { columnString(prepared, index: $0) }
+        let rawPreview = indexByCol["preview"].flatMap { columnString(prepared, index: $0) }
+        return BrownieIgnoreTag.matches(rawTitle, stripBootstrap: false)
+            || BrownieIgnoreTag.matches(rawPreview, stripBootstrap: true)
     }
 
     public static func queryAntigravityRuntimeState(at dbURL: URL, conversationId: String) -> AntigravityRuntimeState? {
@@ -2390,13 +2902,16 @@ public actor ConversationTitleResolver {
             let cwd = idxByCol["workspace_uris"].flatMap { parseAntigravityWorkspaceCwd(columnString(stmt, index: $0)) }
             let ownUpdatedAt = idxByCol["last_modified_time"].flatMap { parseAntigravityTimestamp(columnString(stmt, index: $0)) } ?? .distantPast
             let updatedAt = max(ownUpdatedAt, childInfo?.latestModDate ?? .distantPast)
+            let isIgnored = BrownieIgnoreTag.matches(rawTitle, stripBootstrap: false)
+                || BrownieIgnoreTag.matches(rawPreview, stripBootstrap: true)
 
             return DiscoveredAntigravityThread(
                 sessionId: sessionId,
                 title: resolvedTitle,
                 cwd: cwd,
                 updatedAt: updatedAt,
-                runtimeState: runtimeState
+                runtimeState: runtimeState,
+                isIgnored: isIgnored
             )
         }
 

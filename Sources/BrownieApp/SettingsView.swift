@@ -534,6 +534,10 @@ struct SettingsView: View {
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
 
+            Text("在 Prompt 中加入 [brownie:ignore] 可隐藏特定任务")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+
             Divider()
                 .opacity(0.6)
 

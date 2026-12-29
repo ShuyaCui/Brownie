@@ -2268,6 +2268,340 @@ final class BrownieCoreTests: XCTestCase {
     }
     #endif
 
+    // MARK: - [brownie:ignore] Prompt Marker Filtering
+
+    func testBrownieIgnoreTagMatching() {
+        XCTAssertTrue(BrownieIgnoreTag.matches("[brownie:ignore]"))
+        XCTAssertTrue(BrownieIgnoreTag.matches("[Brownie:Ignore]"))
+        XCTAssertTrue(BrownieIgnoreTag.matches("[BROWNIE:IGNORE]"))
+        XCTAssertTrue(BrownieIgnoreTag.matches("[ brownie : ignore ]"))
+        XCTAssertTrue(BrownieIgnoreTag.matches("每日巡检\n请帮我检查依赖\n[brownie:ignore]"))
+        XCTAssertTrue(
+            BrownieIgnoreTag.matches(
+                "<USER_REQUEST>\n定期同步报表 [brownie:ignore]\n</USER_REQUEST>\n<INSTRUCTIONS>normal</INSTRUCTIONS>"
+            )
+        )
+
+        // Non-matching prose and empty inputs
+        XCTAssertFalse(BrownieIgnoreTag.matches("brownie ignore"))
+        XCTAssertFalse(BrownieIgnoreTag.matches("[brownie:keep]"))
+        XCTAssertFalse(BrownieIgnoreTag.matches("normal prompt"))
+        XCTAssertFalse(BrownieIgnoreTag.matches(nil))
+        XCTAssertFalse(BrownieIgnoreTag.matches("   "))
+
+        // Bootstrap / AGENTS.md noise must not trigger false positives
+        XCTAssertFalse(
+            BrownieIgnoreTag.matches("# AGENTS.md\nMentioning [brownie:ignore] in rules doc")
+        )
+        XCTAssertFalse(
+            BrownieIgnoreTag.matches(
+                "<INSTRUCTIONS>\nUsers may add [brownie:ignore] to hide tasks.\n</INSTRUCTIONS>"
+            )
+        )
+        XCTAssertFalse(
+            BrownieIgnoreTag.matches(
+                "<user_instructions>\nIgnore rule: [brownie:ignore]\n</user_instructions>"
+            )
+        )
+        XCTAssertFalse(
+            BrownieIgnoreTag.matches(
+                "<environment_context>\n[brownie:ignore]\n</environment_context>"
+            )
+        )
+        XCTAssertFalse(
+            BrownieIgnoreTag.matches(
+                "<INSTRUCTIONS>See [brownie:ignore]</INSTRUCTIONS>\n<USER_REQUEST>\nFix login bug\n</USER_REQUEST>"
+            )
+        )
+        XCTAssertFalse(
+            BrownieIgnoreTag.matches(
+                "<INSTRUCTIONS>\nUse [brownie:ignore] when needed.\n</INSTRUCTIONS>\nFix checkout bug"
+            )
+        )
+    }
+
+    func testBrownieIgnoreTagHookAndRolloutFiltering() async throws {
+        let fm = FileManager.default
+        let tempHome = try makeTempDirectory()
+        defer { try? fm.removeItem(at: tempHome) }
+
+        let codexDir = tempHome.appendingPathComponent(".codex", isDirectory: true)
+        let now = Date()
+        let comps = Calendar(identifier: .gregorian).dateComponents([.year, .month, .day], from: now)
+        let dayDir = codexDir
+            .appendingPathComponent("sessions", isDirectory: true)
+            .appendingPathComponent(String(format: "%04d", comps.year ?? 2026), isDirectory: true)
+            .appendingPathComponent(String(format: "%02d", comps.month ?? 1), isDirectory: true)
+            .appendingPathComponent(String(format: "%02d", comps.day ?? 1), isDirectory: true)
+        try fm.createDirectory(at: dayDir, withIntermediateDirectories: true)
+
+        let ignoredCodexId = "01a40000-0000-7000-8000-000000000001"
+        let normalCodexId = "01a40000-0000-7000-8000-000000000002"
+        let longIgnoredCodexId = "01a40000-0000-7000-8000-000000000003"
+
+        let ignoredRolloutURL = dayDir.appendingPathComponent("rollout-2026-12-28T12-00-00-\(ignoredCodexId).jsonl")
+        let normalRolloutURL = dayDir.appendingPathComponent("rollout-2026-12-28T12-01-00-\(normalCodexId).jsonl")
+        let longIgnoredRolloutURL = dayDir.appendingPathComponent("rollout-2026-12-28T12-02-00-\(longIgnoredCodexId).jsonl")
+
+        let ignoredRollout = [
+            #"{"type":"session_meta","payload":{"id":"\#(ignoredCodexId)","cwd":"/Users/suya/Projects/app","source":"vscode"}}"#,
+            #"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md\nRules"}]}}"#,
+            #"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>ctx</environment_context>"}]}}"#,
+            #"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"每日巡检 [brownie:ignore]"}]}}"#,
+            #"{"type":"event_msg","payload":{"type":"item_completed"}}"#
+        ].joined(separator: "\n")
+        try Data(ignoredRollout.utf8).write(to: ignoredRolloutURL)
+
+        let normalRollout = [
+            #"{"type":"session_meta","payload":{"id":"\#(normalCodexId)","cwd":"/Users/suya/Projects/app","source":"vscode"}}"#,
+            #"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md\nDocs mention [brownie:ignore]"},{"type":"input_text","text":"<INSTRUCTIONS>Example: [brownie:ignore]</INSTRUCTIONS>"}]}}"#,
+            #"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Fix login redirect bug"}]}}"#,
+            #"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"text","text":"You can add [brownie:ignore] to hide a task."}]}}"#,
+            #"{"type":"response_item","payload":{"type":"function_call_output","output":"[brownie:ignore]"}}"#,
+            #"{"type":"event_msg","payload":{"type":"item_completed"}}"#
+        ].joined(separator: "\n")
+        try Data(normalRollout.utf8).write(to: normalRolloutURL)
+
+        let filler = String(repeating: "x", count: 140_000)
+        let longIgnoredRollout = [
+            #"{"type":"session_meta","payload":{"id":"\#(longIgnoredCodexId)","cwd":"/Users/suya/Projects/app","source":"vscode"}}"#,
+            #"{"type":"event_msg","payload":{"type":"user_message","message":"Initial normal prompt"}}"#,
+            #"{"type":"response_item","payload":{"type":"function_call_output","output":"\#(filler)"}}"#,
+            #"{"type":"event_msg","payload":{"type":"user_message","message":"Turn 2 now silent [brownie:ignore]"}}"#,
+            #"{"type":"event_msg","payload":{"type":"item_completed"}}"#
+        ].joined(separator: "\n")
+        try Data(longIgnoredRollout.utf8).write(to: longIgnoredRolloutURL)
+
+        // 1. Codex hook normalization
+        let ignoredPromptData = Data(
+            #"{"session_id":"\#(ignoredCodexId)","prompt":"Run cron [Brownie:Ignore]","cwd":"/Users/suya/Projects/app"}"#.utf8
+        )
+        XCTAssertNil(HookNormalizer.normalize(source: .codex, eventName: "UserPromptSubmit", stdinData: ignoredPromptData))
+
+        for eventName in ["PermissionRequest", "PostToolUse", "Stop", "SessionEnd"] {
+            let payload = try JSONSerialization.data(withJSONObject: [
+                "session_id": ignoredCodexId,
+                "cwd": "/Users/suya/Projects/app",
+                "command": "npm test",
+                "transcript_path": ignoredRolloutURL.path
+            ])
+            XCTAssertNil(
+                HookNormalizer.normalize(source: .codex, eventName: eventName, stdinData: payload),
+                "Expected Codex \(eventName) to be ignored via rollout tag"
+            )
+        }
+
+        let normalStopData = try JSONSerialization.data(withJSONObject: [
+            "session_id": normalCodexId,
+            "cwd": "/Users/suya/Projects/app",
+            "transcript_path": normalRolloutURL.path
+        ])
+        let normalStopEvent = try XCTUnwrap(HookNormalizer.normalize(source: .codex, eventName: "Stop", stdinData: normalStopData))
+        XCTAssertEqual(normalStopEvent.status, .done)
+        XCTAssertEqual(normalStopEvent.sessionId, normalCodexId)
+
+        // Long (>128 KiB) multi-turn rollout tail detection
+        XCTAssertTrue(ConversationTitleResolver.isCodexIgnoredRollout(at: longIgnoredRolloutURL))
+        XCTAssertFalse(ConversationTitleResolver.isCodexIgnoredRollout(at: normalRolloutURL))
+
+        // 2. Rollout-only Codex discovery skips ignored & long-ignored threads while keeping normal thread
+        let resolver = ConversationTitleResolver(homeDirectory: tempHome, environment: [:])
+        let discoveredCodex = await resolver.discoverActiveCodexThreads(now: now, trackedSessionIds: [])
+        XCTAssertEqual(Set(discoveredCodex.map(\.sessionId)), Set([normalCodexId]))
+
+        // 3. Antigravity hook normalization + transcript checks
+        let ignoredAgId = "ag-ignored-1"
+        let normalAgId = "ag-normal-1"
+        let agBase = tempHome.appendingPathComponent(".gemini/antigravity/brain", isDirectory: true)
+        let ignoredAgLogs = agBase.appendingPathComponent("\(ignoredAgId)/.system_generated/logs", isDirectory: true)
+        let normalAgLogs = agBase.appendingPathComponent("\(normalAgId)/.system_generated/logs", isDirectory: true)
+        try fm.createDirectory(at: ignoredAgLogs, withIntermediateDirectories: true)
+        try fm.createDirectory(at: normalAgLogs, withIntermediateDirectories: true)
+
+        let ignoredAgTranscript = [
+            #"{"type":"USER_INPUT","source":"user","content":"Check staging logs [brownie:ignore]"}"#,
+            #"{"type":"ASSISTANT_RESPONSE","source":"assistant","content":"Checking..."}"#
+        ].joined(separator: "\n")
+        try Data(ignoredAgTranscript.utf8).write(to: ignoredAgLogs.appendingPathComponent("transcript_full.jsonl"))
+
+        let normalAgTranscript = [
+            #"{"type":"USER_INPUT","source":"user","content":"Fix chart tooltip overflow"}"#,
+            #"{"type":"ASSISTANT_RESPONSE","source":"assistant","content":"Tip: add [brownie:ignore] to skip tasks."}"#
+        ].joined(separator: "\n")
+        try Data(normalAgTranscript.utf8).write(to: normalAgLogs.appendingPathComponent("transcript_full.jsonl"))
+
+        let agIgnoredPre = Data(
+            #"{"conversationId":"\#(ignoredAgId)","lastUserInput":"Daily sync [brownie:ignore]","cwd":"/Users/suya/Projects/app","invocationNum":0}"#.utf8
+        )
+        XCTAssertNil(HookNormalizer.normalize(source: .antigravity, eventName: "PreInvocation", stdinData: agIgnoredPre))
+
+        let agIgnoredArtifactDir = agBase.appendingPathComponent(ignoredAgId, isDirectory: true).path
+        let agIgnoredAsk = try JSONSerialization.data(withJSONObject: [
+            "conversationId": ignoredAgId,
+            "toolCall": ["name": "ask_question", "args": ["question": "Proceed?"]],
+            "artifactDirectoryPath": agIgnoredArtifactDir
+        ])
+        XCTAssertNil(HookNormalizer.normalize(source: .antigravity, eventName: "PreToolUse", stdinData: agIgnoredAsk))
+
+        let agIgnoredStop = try JSONSerialization.data(withJSONObject: [
+            "conversationId": ignoredAgId,
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true,
+            "artifactDirectoryPath": agIgnoredArtifactDir
+        ])
+        XCTAssertNil(HookNormalizer.normalize(source: .antigravity, eventName: "Stop", stdinData: agIgnoredStop))
+
+        let agNormalArtifactDir = agBase.appendingPathComponent(normalAgId, isDirectory: true).path
+        let agNormalStop = try JSONSerialization.data(withJSONObject: [
+            "conversationId": normalAgId,
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true,
+            "artifactDirectoryPath": agNormalArtifactDir
+        ])
+        let agNormalEvent = try XCTUnwrap(HookNormalizer.normalize(source: .antigravity, eventName: "Stop", stdinData: agNormalStop))
+        XCTAssertEqual(agNormalEvent.status, .done)
+        XCTAssertEqual(agNormalEvent.sessionId, normalAgId)
+
+        // 4. resolveMetadata & resolveMetadataBatch
+        let ignoredCodexMeta = await resolver.resolveMetadata(
+            TitleLookupRequest(sessionId: ignoredCodexId, source: .codex, transcriptPath: ignoredRolloutURL.path)
+        )
+        XCTAssertTrue(ignoredCodexMeta.isIgnored)
+
+        let normalCodexMeta = await resolver.resolveMetadata(
+            TitleLookupRequest(sessionId: normalCodexId, source: .codex, transcriptPath: normalRolloutURL.path)
+        )
+        XCTAssertFalse(normalCodexMeta.isIgnored)
+
+        let batch = await resolver.resolveMetadataBatch([
+            TitleLookupRequest(sessionId: ignoredCodexId, source: .codex, transcriptPath: ignoredRolloutURL.path),
+            TitleLookupRequest(sessionId: normalCodexId, source: .codex, transcriptPath: normalRolloutURL.path),
+            TitleLookupRequest(sessionId: ignoredAgId, source: .antigravity, transcriptPath: agIgnoredArtifactDir),
+            TitleLookupRequest(sessionId: normalAgId, source: .antigravity, transcriptPath: agNormalArtifactDir)
+        ])
+        XCTAssertEqual(batch[ignoredCodexId]?.isIgnored, true)
+        XCTAssertEqual(batch[normalCodexId]?.isIgnored, false)
+        XCTAssertEqual(batch[ignoredAgId]?.isIgnored, true)
+        XCTAssertEqual(batch[normalAgId]?.isIgnored, false)
+    }
+
+    #if canImport(SQLite3)
+    func testBrownieIgnoreTagSQLiteDiscoveryFiltering() async throws {
+        let fm = FileManager.default
+        let tempHome = try makeTempDirectory()
+        defer { try? fm.removeItem(at: tempHome) }
+
+        let now = Date()
+        let nowSec = Int64(now.timeIntervalSince1970)
+        let nowMs = nowSec * 1000
+        let isoNow = ISO8601DateFormatter().string(from: now)
+
+        // 1. Codex state_5.sqlite
+        let codexDir = tempHome.appendingPathComponent(".codex", isDirectory: true)
+        let rolloutsDir = codexDir.appendingPathComponent("rollouts", isDirectory: true)
+        try fm.createDirectory(at: rolloutsDir, withIntermediateDirectories: true)
+
+        let dbIgnoredURL = rolloutsDir.appendingPathComponent("rollout-db-ignored.jsonl")
+        let rolloutOnlyIgnoredURL = rolloutsDir.appendingPathComponent("rollout-only-ignored.jsonl")
+        let realCodexURL = rolloutsDir.appendingPathComponent("rollout-real.jsonl")
+
+        try Data(#"{"type":"event_msg","payload":{"type":"item_completed"}}"#.utf8).write(to: dbIgnoredURL)
+        try Data([
+            #"{"type":"session_meta","payload":{"id":"cx-rollout-ignored","cwd":"/Users/suya/Projects/app","source":"vscode"}}"#,
+            #"{"type":"event_msg","payload":{"type":"user_message","message":"整理本周变更并发送 [brownie:ignore]"}}"#,
+            #"{"type":"event_msg","payload":{"type":"item_completed"}}"#
+        ].joined(separator: "\n").utf8).write(to: rolloutOnlyIgnoredURL)
+        try Data([
+            #"{"type":"session_meta","payload":{"id":"cx-real","cwd":"/Users/suya/Projects/app","source":"vscode"}}"#,
+            #"{"type":"event_msg","payload":{"type":"user_message","message":"Fix search ranking"}}"#,
+            #"{"type":"event_msg","payload":{"type":"item_completed"}}"#
+        ].joined(separator: "\n").utf8).write(to: realCodexURL)
+
+        let codexDBURL = codexDir.appendingPathComponent("state_5.sqlite")
+        try executeSQL(at: codexDBURL, statements: [
+            """
+            CREATE TABLE threads (
+                id TEXT PRIMARY KEY,
+                rollout_path TEXT,
+                updated_at INTEGER,
+                updated_at_ms INTEGER,
+                source TEXT,
+                thread_source TEXT,
+                cwd TEXT,
+                name TEXT,
+                title TEXT,
+                preview TEXT,
+                first_user_message TEXT,
+                archived INTEGER,
+                attached_thread_parent_id TEXT
+            );
+            """,
+            "INSERT INTO threads VALUES ('cx-db-ignored', '\(dbIgnoredURL.path)', \(nowSec), \(nowMs), 'vscode', NULL, '/Users/suya/Projects/app', '每日依赖巡检', '每日依赖巡检', '每日依赖巡检', '检查 npm 过期包 [brownie:ignore]', 0, NULL);",
+            "INSERT INTO threads VALUES ('cx-rollout-ignored', '\(rolloutOnlyIgnoredURL.path)', \(nowSec), \(nowMs), 'vscode', NULL, '/Users/suya/Projects/app', '周报同步', '周报同步', '整理本周变更...', '整理本周变更...', 0, NULL);",
+            "INSERT INTO threads VALUES ('cx-real', '\(realCodexURL.path)', \(nowSec), \(nowMs), 'vscode', NULL, '/Users/suya/Projects/app', 'Fix search ranking', '', 'Fix search ranking', 'Fix search ranking', 0, NULL);"
+        ])
+
+        // 2. Antigravity conversation_summaries.db
+        let agDir = tempHome.appendingPathComponent(".gemini/antigravity", isDirectory: true)
+        let agTranscriptLogs = agDir
+            .appendingPathComponent("brain/ag-transcript-ignored/.system_generated/logs", isDirectory: true)
+        try fm.createDirectory(at: agTranscriptLogs, withIntermediateDirectories: true)
+        try Data(
+            #"{"type":"USER_INPUT","source":"user","content":"Auto triage issues [brownie:ignore]"}"#.utf8
+        ).write(to: agTranscriptLogs.appendingPathComponent("transcript_full.jsonl"))
+
+        let agDBURL = agDir.appendingPathComponent("conversation_summaries.db")
+        try executeSQL(at: agDBURL, statements: [
+            """
+            CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                preview TEXT,
+                last_modified_time TEXT,
+                workspace_uris TEXT,
+                status TEXT,
+                parent_conversation_id TEXT,
+                nesting_depth INTEGER,
+                not_fully_idle INTEGER,
+                killed INTEGER
+            );
+            """,
+            "INSERT INTO conversation_summaries VALUES ('ag-preview-ignored', 'Nightly Cleanup', 'Run cleanup [brownie:ignore]', '\(isoNow)', '[\"file:///Users/suya/Projects/app\"]', 'CASCADE_RUN_STATUS_RUNNING', '', 0, 0, 0);",
+            "INSERT INTO conversation_summaries VALUES ('ag-transcript-ignored', 'Auto Triage', 'Auto triage issues', '\(isoNow)', '[\"file:///Users/suya/Projects/app\"]', 'CASCADE_RUN_STATUS_RUNNING', '', 0, 0, 0);",
+            "INSERT INTO conversation_summaries VALUES ('ag-real', 'Fix sidebar layout', 'Fix sidebar layout', '\(isoNow)', '[\"file:///Users/suya/Projects/app\"]', 'CASCADE_RUN_STATUS_RUNNING', '', 0, 0, 0);"
+        ])
+
+        let resolver = ConversationTitleResolver(homeDirectory: tempHome, environment: [:])
+
+        let discoveredCodex = await resolver.discoverActiveCodexThreads(
+            now: now,
+            trackedSessionIds: ["cx-db-ignored", "cx-rollout-ignored"]
+        )
+        XCTAssertEqual(Set(discoveredCodex.map(\.sessionId)), Set(["cx-real"]))
+
+        let rolloutIgnoredMeta = await resolver.resolveMetadata(
+            TitleLookupRequest(sessionId: "cx-rollout-ignored", source: .codex, transcriptPath: nil)
+        )
+        XCTAssertTrue(rolloutIgnoredMeta.isIgnored)
+
+        let discoveredAg = await resolver.discoverActiveAntigravityThreads(
+            now: now,
+            trackedSessionIds: ["ag-preview-ignored", "ag-transcript-ignored"]
+        )
+        XCTAssertEqual(Set(discoveredAg.map(\.sessionId)), Set(["ag-real"]))
+
+        let agIgnoredMeta = await resolver.resolveMetadata(
+            TitleLookupRequest(sessionId: "ag-transcript-ignored", source: .antigravity, transcriptPath: nil)
+        )
+        XCTAssertTrue(agIgnoredMeta.isIgnored)
+
+        let agRealMeta = await resolver.resolveMetadata(
+            TitleLookupRequest(sessionId: "ag-real", source: .antigravity, transcriptPath: nil)
+        )
+        XCTAssertFalse(agRealMeta.isIgnored)
+    }
+    #endif
+
     // MARK: - Test Helpers
 
     private func makeTempDirectory() throws -> URL {

@@ -105,6 +105,10 @@ codesign --force --deep --sign - build/Brownie.app
 - 权限：目录 `~/.brownie` 为 `0700`，Socket 文件为 `0600`
 - Fail-open：即使 Brownie 未启动、Socket 不可用或输入 JSON 损坏，`brownie-hook` 也会在 `<= 100ms` 预算内静默退出 `0`
 
+### 隐藏特定任务（`[brownie:ignore]`）
+
+在不想出现在 Brownie 列表中的任务（如 Codex / Antigravity 的定时任务或自动化任务）的 Prompt 任意位置加入 **`[brownie:ignore]`**（大小写不敏感，允许方括号/冒号两侧有空白），Brownie 会在 Hook、本地 SQLite / rollout / transcript 同步、远端 Hook 脚本及桌面同步中静默跳过该任务（不进列表、不弹窗、不响铃）。只出现在 `# AGENTS.md`、`<INSTRUCTIONS>`、助手回复或工具输出中的标记不会误触发忽略。
+
 ---
 
 ## 快捷键 `⌘⇧N` 与赏袜子放生（🧦）

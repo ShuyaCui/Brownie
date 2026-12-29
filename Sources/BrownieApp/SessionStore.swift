@@ -118,6 +118,8 @@ final class SessionStore {
     private var codexIdleStreakBySessionId: [String: Int] = [:]
     @ObservationIgnored
     private var isAntigravitySyncInFlight: Bool = false
+    @ObservationIgnored
+    private var ignoredSessionIds: Set<String> = []
 
     private static let dayFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -357,6 +359,17 @@ final class SessionStore {
             && (ConversationTitleResolver.isCodexInternalPrompt(event.promptText)
                 || ConversationTitleResolver.isCodexInternalPrompt(event.conversationTitle)) {
             if needsPersist { persistState() }
+            return
+        }
+
+        if ignoredSessionIds.contains(event.sessionId) {
+            if needsPersist { persistState() }
+            return
+        }
+
+        if BrownieIgnoreTag.matches(event.promptText, stripBootstrap: true)
+            || BrownieIgnoreTag.matches(event.conversationTitle, stripBootstrap: false) {
+            purgeIgnoredSessions([event.sessionId], forcePersist: needsPersist)
             return
         }
 
@@ -609,6 +622,12 @@ final class SessionStore {
         var seenDesktopIds = Set<String>()
 
         for conv in result.conversations {
+            if ignoredSessionIds.contains(conv.sessionId)
+                || BrownieIgnoreTag.matches(conv.title, stripBootstrap: false) {
+                purgeIgnoredSessions([conv.sessionId])
+                continue
+            }
+
             let normConvTitle = DesktopSidebarParser.normalizeTitleForMatching(conv.title)
             if let localMatch = localHookSessions.first(where: { local in
                 local.id == conv.sessionId ||
@@ -1512,6 +1531,10 @@ final class SessionStore {
         var newlyCompletedSessions: [SessionRecord] = []
 
         for thread in discovered {
+            if ignoredSessionIds.contains(thread.sessionId)
+                || BrownieIgnoreTag.matches(thread.title?.title, stripBootstrap: false) {
+                continue
+            }
             let activityDate = thread.updatedAt
             let ageSinceActivity = (activityDate == .distantPast) ? .infinity : now.timeIntervalSince(activityDate)
             let existingIndex = sessions.firstIndex(where: { $0.id == thread.sessionId })
@@ -1700,6 +1723,10 @@ final class SessionStore {
         var newlyCompletedSessions: [SessionRecord] = []
 
         for thread in discovered where !thread.isSubagent {
+            if ignoredSessionIds.contains(thread.sessionId)
+                || BrownieIgnoreTag.matches(thread.title?.title, stripBootstrap: false) {
+                continue
+            }
             let activityDate = max(thread.updatedAt, thread.rolloutModificationDate ?? .distantPast)
             let ageSinceActivity = now.timeIntervalSince(activityDate)
             let existingIndex = sessions.firstIndex(where: { $0.id == thread.sessionId })
@@ -1929,7 +1956,8 @@ final class SessionStore {
         var lullabyDirty = false
         var newlyWaitingSessions: [SessionRecord] = []
         var newlyCompletedSessions: [SessionRecord] = []
-        var internalCodexIdsToRemove = Set<String>()
+        var sessionIdsToRemove = Set<String>()
+        var ignoredIdsFound = Set<String>()
 
         for index in sessions.indices {
             let record = sessions[index]
@@ -1937,11 +1965,17 @@ final class SessionStore {
                 continue
             }
 
+            if meta.isIgnored || BrownieIgnoreTag.matches(meta.title?.title, stripBootstrap: false) {
+                ignoredIdsFound.insert(record.id)
+                sessionIdsToRemove.insert(record.id)
+                continue
+            }
+
             if record.source == .codex,
                !record.isTitleCustom,
                record.titleSource != .custom,
                ConversationTitleResolver.isCodexInternalPrompt(meta.title?.title) {
-                internalCodexIdsToRemove.insert(record.id)
+                sessionIdsToRemove.insert(record.id)
                 continue
             }
 
@@ -2018,18 +2052,14 @@ final class SessionStore {
             }
         }
 
-        if !internalCodexIdsToRemove.isEmpty {
-            sessions.removeAll { internalCodexIdsToRemove.contains($0.id) }
-            let validIds = activeSelectableSessionIds()
-            returnStack.prune(keeping: validIds)
-            if let activeId = activeFocusSessionId, internalCodexIdsToRemove.contains(activeId) {
-                activeFocusSessionId = nil
+        if !ignoredIdsFound.isEmpty {
+            ignoredSessionIds.formUnion(ignoredIdsFound)
+        }
+        if !sessionIdsToRemove.isEmpty {
+            if removeSessionsAndCleanup(sessionIdsToRemove) {
+                didChange = true
+                lullabyDirty = true
             }
-            if let currentExpanded = expandedId, internalCodexIdsToRemove.contains(currentExpanded) {
-                expandedId = nil
-            }
-            didChange = true
-            lullabyDirty = true
         }
 
         if didChange {
@@ -2079,6 +2109,66 @@ final class SessionStore {
         freedCountDayKey = today
         freedTodayCount = 0
         return true
+    }
+
+    private func purgeIgnoredSessions(_ ids: Set<String>, forcePersist: Bool = false) {
+        guard !ids.isEmpty else {
+            if forcePersist {
+                persistState()
+            }
+            return
+        }
+        ignoredSessionIds.formUnion(ids)
+        let didRemove = removeSessionsAndCleanup(ids)
+        if didRemove {
+            audio.setLullabyMode(activeSessions.isEmpty)
+        }
+        if didRemove || forcePersist {
+            persistState()
+        }
+    }
+
+    @discardableResult
+    private func removeSessionsAndCleanup(_ ids: Set<String>) -> Bool {
+        guard !ids.isEmpty else { return false }
+        let beforeCount = sessions.count
+        sessions.removeAll { ids.contains($0.id) }
+        var didChange = (sessions.count != beforeCount)
+
+        for id in ids {
+            if trackedDesktopSessionIds.remove(id) != nil { didChange = true }
+            if desktopIdleStreakBySessionId.removeValue(forKey: id) != nil { didChange = true }
+            if desktopCanonicalTitles.removeValue(forKey: id) != nil { didChange = true }
+            if codexIdleStreakBySessionId.removeValue(forKey: id) != nil { didChange = true }
+            if antigravityIdleStreakBySessionId.removeValue(forKey: id) != nil { didChange = true }
+            if pokeBubbles.removeValue(forKey: id) != nil { didChange = true }
+            if squishedIds.remove(id) != nil { didChange = true }
+            if freeingStartedAt.removeValue(forKey: id) != nil { didChange = true }
+            if lastTitleLookupAtBySession.removeValue(forKey: id) != nil { didChange = true }
+            if freeingTokens.removeValue(forKey: id) != nil { didChange = true }
+        }
+
+        if let activeId = activeFocusSessionId, ids.contains(activeId) {
+            activeFocusSessionId = nil
+            didChange = true
+        }
+        if let currentExpanded = expandedId, ids.contains(currentExpanded) {
+            expandedId = nil
+            didChange = true
+        }
+        if let editingId = editingTitleSessionId, ids.contains(editingId) {
+            editingTitleSessionId = nil
+            draftTitle = ""
+            didChange = true
+        }
+
+        let validIds = activeSelectableSessionIds()
+        let beforeStack = returnStack.items
+        returnStack.prune(keeping: validIds)
+        if returnStack.items != beforeStack {
+            didChange = true
+        }
+        return didChange
     }
 
     private func pruneReturnStack() {
@@ -2158,6 +2248,17 @@ final class SessionStore {
                 && record.titleSource != .custom
                 && ConversationTitleResolver.isCodexInternalPrompt(record.title)
         }
+
+        // Remove previously persisted sessions marked with [brownie:ignore].
+        var persistedIgnoredIds = Set<String>()
+        sessions.removeAll { record in
+            if BrownieIgnoreTag.matches(record.title, stripBootstrap: false) {
+                persistedIgnoredIds.insert(record.id)
+                return true
+            }
+            return false
+        }
+        ignoredSessionIds.formUnion(persistedIgnoredIds)
 
         let validIds = activeSelectableSessionIds()
         returnStack.prune(keeping: validIds)

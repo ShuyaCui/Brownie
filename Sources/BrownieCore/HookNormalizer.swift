@@ -91,6 +91,14 @@ public enum HookNormalizer {
             in: json,
             keys: ["conversationTitle", "conversation_title", "sessionTitle", "session_title", "title"]
         )
+        if BrownieIgnoreTag.matches(promptText, stripBootstrap: true)
+            || BrownieIgnoreTag.matches(conversationTitle, stripBootstrap: false) {
+            return nil
+        }
+        if let transcriptPath,
+           ConversationTitleResolver.isAntigravityIgnoredTranscript(transcriptPath: transcriptPath) {
+            return nil
+        }
         let deepLinkURL = firstNonEmptyString(in: json, keys: deepLinkKeys)
         let isRemote = firstBool(in: json, keys: ["is_remote", "isRemote"]) ?? false
 
@@ -223,15 +231,24 @@ public enum HookNormalizer {
             keys: ["thread_name", "threadName", "conversation_title", "conversationTitle", "session_title", "sessionTitle", "title"]
         )
         if ConversationTitleResolver.isCodexInternalPrompt(promptText)
-            || ConversationTitleResolver.isCodexInternalPrompt(conversationTitle) {
+            || ConversationTitleResolver.isCodexInternalPrompt(conversationTitle)
+            || BrownieIgnoreTag.matches(promptText, stripBootstrap: true)
+            || BrownieIgnoreTag.matches(conversationTitle, stripBootstrap: false) {
             return nil
         }
-        if promptText == nil,
-           (effectiveEvent == "Stop" || effectiveEvent == "SessionEnd" || effectiveEvent == "PostToolUse"),
-           let transcriptPath,
-           FileManager.default.fileExists(atPath: transcriptPath),
-           ConversationTitleResolver.isCodexInternalRollout(at: URL(fileURLWithPath: transcriptPath)) {
-            return nil
+        if let transcriptPath {
+            let expandedPath = (transcriptPath as NSString).expandingTildeInPath
+            if FileManager.default.fileExists(atPath: expandedPath) {
+                let transcriptURL = URL(fileURLWithPath: expandedPath)
+                if ConversationTitleResolver.isCodexIgnoredRollout(at: transcriptURL) {
+                    return nil
+                }
+                if promptText == nil,
+                   (effectiveEvent == "PermissionRequest" || effectiveEvent == "Stop" || effectiveEvent == "SessionEnd" || effectiveEvent == "PostToolUse"),
+                   ConversationTitleResolver.isCodexInternalRollout(at: transcriptURL) {
+                    return nil
+                }
+            }
         }
         let assistantSummary = firstNonEmptyString(
             in: json,
