@@ -201,6 +201,176 @@ def codex_rollout_is_ignored(transcript_path):
                     return True
     return False
 
+def is_codex_internal_source(source_val, thread_source_val=None):
+    markers = (
+        "\"internal\"",
+        "memory_consolidation",
+        "memoryconsolidation",
+        "memory-consolidation",
+        "memory_writing",
+        "memorywriting",
+        "memory-writing",
+    )
+    if isinstance(source_val, dict):
+        if source_val.get("internal") is not None or source_val.get("subagent") is not None:
+            return True
+    for candidate in (source_val, thread_source_val):
+        if not isinstance(candidate, str):
+            continue
+        trimmed = candidate.strip()
+        if not trimmed:
+            continue
+        lower = trimmed.lower()
+        if lower == "internal" or any(m in lower for m in markers):
+            return True
+    return False
+
+def _path_components(path_str):
+    expanded = os.path.expanduser(path_str)
+    normalized = os.path.normpath(expanded)
+    parts = [p for p in normalized.split(os.sep) if p]
+    return parts
+
+def _is_memory_dir_name(name):
+    lower = name.lower()
+    return lower == "memories" or lower.startswith("memories_")
+
+def is_codex_internal_memory_cwd(cwd):
+    if not isinstance(cwd, str) or not cwd.strip():
+        return False
+    parts = _path_components(cwd.strip())
+    for idx in range(len(parts) - 1):
+        if parts[idx].lower() == ".codex" and _is_memory_dir_name(parts[idx + 1]):
+            return True
+    codex_home = (os.environ.get("CODEX_HOME") or "").strip()
+    if codex_home:
+        home_parts = _path_components(codex_home)
+        if len(parts) > len(home_parts) and parts[:len(home_parts)] == home_parts:
+            if _is_memory_dir_name(parts[len(home_parts)]):
+                return True
+    return False
+
+def is_codex_internal_prompt(text):
+    if not isinstance(text, str):
+        return False
+    quote_chars = "\"\x27\u201c\u201d`"
+    trimmed = text.strip().strip(quote_chars).strip()
+    if not trimmed:
+        return False
+    heading_stripped = trimmed.lstrip("#").strip().strip(quote_chars).strip()
+    if not heading_stripped:
+        return False
+    normalized = " ".join(heading_stripped.split()).lower()
+    if normalized.startswith("this is an app-generated request"):
+        return True
+    if "this is an app-generated request for a" in normalized and "the user did not write" in normalized:
+        return True
+    if normalized.startswith("consolidate the supplied rollout summari"):
+        return True
+    if normalized.startswith("consolidate the following rollout summaries into memory_summary.md"):
+        return True
+    if "consolidate the supplied rollout summaries into memory_summary.md" in normalized:
+        return True
+    if "consolidate the following rollout summaries into memory_summary.md" in normalized:
+        return True
+    if normalized.startswith("memory writing agent:"):
+        return True
+    if "memory writing agent: phase " in normalized:
+        return True
+    if normalized.startswith("you are a memory writing agent"):
+        return True
+    if "you are a memory writing agent. your job:" in normalized:
+        return True
+    without_ellipsis = normalized
+    while True:
+        if without_ellipsis.endswith("\u2026"):
+            without_ellipsis = without_ellipsis[:-1].strip()
+        elif without_ellipsis.endswith("..."):
+            without_ellipsis = without_ellipsis[:-3].strip()
+        else:
+            break
+    if without_ellipsis == "memory writing agent":
+        return True
+    return False
+
+def extract_codex_message_text(raw_content):
+    if isinstance(raw_content, str):
+        return raw_content
+    if isinstance(raw_content, list):
+        chunks = []
+        for part in raw_content:
+            if not isinstance(part, dict):
+                continue
+            part_type = part.get("type")
+            if isinstance(part_type, str):
+                part_type = part_type.lower()
+            if part_type is None or part_type in ("input_text", "text"):
+                text = part.get("text")
+                if isinstance(text, str) and text:
+                    chunks.append(text)
+        if chunks:
+            return "\n".join(chunks)
+    return None
+
+def codex_rollout_is_internal(transcript_path):
+    if not transcript_path:
+        return False
+    expanded = os.path.expanduser(transcript_path)
+    if not os.path.isfile(expanded):
+        return False
+    try:
+        with open(expanded, "rb") as f:
+            prefix = f.read(MAX_TRANSCRIPT_SCAN_BYTES)
+    except Exception:
+        return False
+    text = prefix.decode("utf-8", errors="ignore")
+    checked_first_user = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        entry_type = obj.get("type")
+        payload = obj.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        if entry_type == "session_meta":
+            if is_codex_internal_source(payload.get("source"), payload.get("thread_source")):
+                return True
+            cwd = first_str(payload, ["cwd", "working_directory"])
+            if is_codex_internal_memory_cwd(cwd):
+                return True
+            title = first_str(payload, ["thread_name", "title"])
+            if is_codex_internal_prompt(title):
+                return True
+        elif entry_type == "event_msg" and payload.get("type") == "user_message" and not checked_first_user:
+            message = payload.get("message")
+            if isinstance(message, str):
+                if is_codex_internal_prompt(message):
+                    return True
+                if strip_bootstrap_noise(message):
+                    checked_first_user = True
+        elif entry_type == "response_item" and payload.get("type") == "message":
+            role = payload.get("role")
+            role_lower = role.lower() if isinstance(role, str) else ""
+            if role_lower in ("developer", "system"):
+                msg_text = extract_codex_message_text(payload.get("content"))
+                if is_codex_internal_prompt(msg_text):
+                    return True
+            elif role_lower == "user" and not checked_first_user:
+                msg_text = extract_codex_message_text(payload.get("content"))
+                if isinstance(msg_text, str):
+                    if is_codex_internal_prompt(msg_text):
+                        return True
+                    if strip_bootstrap_noise(msg_text):
+                        checked_first_user = True
+    return False
+
 def antigravity_transcript_file_is_ignored(file_path):
     for raw_bytes, starts_mid_line in read_prefix_and_tail_slices(file_path):
         text = decode_slice_text(raw_bytes, starts_mid_line)
@@ -451,15 +621,23 @@ def main():
         effective_event = event or first_str(data, ["hook_event_name", "hookEventName", "event"])
         if not effective_event:
             return
+        thread_source = first_str(data, ["thread_source", "threadSource"])
+        if is_codex_internal_source(data.get("source"), thread_source):
+            return
         explicit_id = first_str(data, ["session_id", "sessionId", "thread-id", "thread_id", "threadId"])
         cwd = first_str(data, ["cwd", "working_directory", "workingDirectory"])
+        if is_codex_internal_memory_cwd(cwd):
+            return
         prompt_text = extract_prompt(data, ["prompt", "last_user_prompt", "lastUserPrompt", "input-messages", "input_messages", "inputMessages"])
         conversation_title = first_str(data, ["thread_name", "threadName", "conversation_title", "conversationTitle", "session_title", "sessionTitle", "title"])
         transcript_path = first_str(data, ["transcript_path", "transcriptPath", "rollout_path", "rolloutPath"])
         if (
-            contains_ignore_tag(prompt_text, strip_bootstrap=True)
+            is_codex_internal_prompt(prompt_text)
+            or is_codex_internal_prompt(conversation_title)
+            or contains_ignore_tag(prompt_text, strip_bootstrap=True)
             or contains_ignore_tag(conversation_title, strip_bootstrap=False)
             or codex_rollout_is_ignored(transcript_path)
+            or codex_rollout_is_internal(transcript_path)
         ):
             return
         assistant_summary = first_str(data, ["last_assistant_message", "last-assistant-message", "lastAssistantMessage", "summary", "message"])

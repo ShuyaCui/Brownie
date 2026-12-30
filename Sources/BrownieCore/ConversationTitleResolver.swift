@@ -321,7 +321,7 @@ public actor ConversationTitleResolver {
                 let expanded = Self.expandTilde(rawTranscript, homeDirectory: homeDirectory)
                 let rolloutURL = URL(fileURLWithPath: expanded)
                 if fm.fileExists(atPath: rolloutURL.path),
-                   cachedCodexRolloutIgnored(at: rolloutURL) {
+                   (cachedCodexRolloutIgnored(at: rolloutURL) || Self.isCodexInternalRollout(at: rolloutURL)) {
                     return true
                 }
             }
@@ -625,6 +625,7 @@ public actor ConversationTitleResolver {
             }
 
             if BrownieIgnoreTag.matches(resolvedTitle?.title, stripBootstrap: false)
+                || Self.isCodexInternalMemoryCwd(candidate.cwd, environment: environment)
                 || Self.isCodexInternalPrompt(resolvedTitle?.title)
                 || (resolvedTitle == nil && Self.isCodexInternalRollout(at: candidate.rolloutURL)) {
                 continue
@@ -1286,6 +1287,71 @@ public actor ConversationTitleResolver {
         return false
     }
 
+    public static func isCodexInternalSource(
+        source: String?,
+        threadSource: String? = nil
+    ) -> Bool {
+        let markers = [
+            "\"internal\"",
+            "memory_consolidation",
+            "memoryconsolidation",
+            "memory-consolidation",
+            "memory_writing",
+            "memorywriting",
+            "memory-writing"
+        ]
+        for candidate in [source, threadSource] {
+            guard let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty else {
+                continue
+            }
+            let lower = trimmed.lowercased()
+            if lower == "internal" || markers.contains(where: { lower.contains($0) }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    public static func isCodexInternalMemoryCwd(
+        _ cwd: String?,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        guard let raw = cwd?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return false
+        }
+        let expanded = (raw as NSString).expandingTildeInPath
+        let cwdComponents = URL(fileURLWithPath: expanded).standardizedFileURL.pathComponents
+
+        func isMemoryDirectoryName(_ component: String) -> Bool {
+            let lower = component.lowercased()
+            return lower == "memories" || lower.hasPrefix("memories_")
+        }
+
+        if cwdComponents.count >= 2 {
+            for index in 0..<(cwdComponents.count - 1) {
+                if cwdComponents[index].lowercased() == ".codex",
+                   isMemoryDirectoryName(cwdComponents[index + 1]) {
+                    return true
+                }
+            }
+        }
+
+        if let rawCodexHome = environment["CODEX_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawCodexHome.isEmpty {
+            let expandedHome = (rawCodexHome as NSString).expandingTildeInPath
+            let homeComponents = URL(fileURLWithPath: expandedHome).standardizedFileURL.pathComponents
+            if cwdComponents.count > homeComponents.count,
+               Array(cwdComponents.prefix(homeComponents.count)) == homeComponents,
+               isMemoryDirectoryName(cwdComponents[homeComponents.count]) {
+                return true
+            }
+        }
+
+        return false
+    }
+
     public static func isCodexInternalPrompt(_ text: String?) -> Bool {
         guard let text else { return false }
         let quoteChars = CharacterSet(charactersIn: "\"'“”`")
@@ -1295,7 +1361,17 @@ public actor ConversationTitleResolver {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
 
-        let normalized = trimmed
+        var headingStripped = trimmed
+        while headingStripped.hasPrefix("#") {
+            headingStripped.removeFirst()
+        }
+        let cleaned = headingStripped
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: quoteChars)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return false }
+
+        let normalized = cleaned
             .components(separatedBy: .whitespacesAndNewlines)
             .filter { !$0.isEmpty }
             .joined(separator: " ")
@@ -1317,17 +1393,47 @@ public actor ConversationTitleResolver {
         if normalized.contains("consolidate the supplied rollout summaries into memory_summary.md") {
             return true
         }
+        if normalized.contains("consolidate the following rollout summaries into memory_summary.md") {
+            return true
+        }
+        if normalized.hasPrefix("memory writing agent:") {
+            return true
+        }
+        if normalized.contains("memory writing agent: phase ") {
+            return true
+        }
+        if normalized.hasPrefix("you are a memory writing agent") {
+            return true
+        }
+        if normalized.contains("you are a memory writing agent. your job:") {
+            return true
+        }
+        var withoutEllipsis = normalized
+        while true {
+            if withoutEllipsis.hasSuffix("…") {
+                withoutEllipsis.removeLast()
+            } else if withoutEllipsis.hasSuffix("...") {
+                withoutEllipsis.removeLast(3)
+            } else {
+                break
+            }
+            withoutEllipsis = withoutEllipsis.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if withoutEllipsis == "memory writing agent" {
+            return true
+        }
         return false
     }
 
     public static func isCodexInternalRollout(
         at fileURL: URL,
-        maxBytes: Int = 32_768
+        maxBytes: Int = 131_072
     ) -> Bool {
         guard let prefixData = readPrefix(of: fileURL, maxBytes: maxBytes) else {
             return false
         }
         let text = String(decoding: prefixData, as: UTF8.self)
+        var checkedFirstUserMessage = false
         for rawLine in text.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             guard !line.isEmpty,
@@ -1339,19 +1445,51 @@ public actor ConversationTitleResolver {
             }
 
             if entryType == "session_meta" {
+                if let sourceDict = payload["source"] as? [String: Any],
+                   (sourceDict["internal"] != nil || sourceDict["subagent"] != nil) {
+                    return true
+                }
+                let sourceStr = payload["source"] as? String
+                let threadSourceStr = payload["thread_source"] as? String
+                if isCodexInternalSource(source: sourceStr, threadSource: threadSourceStr) {
+                    return true
+                }
+                let cwd = firstNonEmptyString(in: payload, keys: ["cwd", "working_directory"])
+                if isCodexInternalMemoryCwd(cwd) {
+                    return true
+                }
                 if let rawName = firstNonEmptyString(in: payload, keys: ["thread_name", "title"]),
                    isCodexInternalPrompt(rawName) {
                     return true
                 }
             } else if entryType == "event_msg",
                       (payload["type"] as? String) == "user_message",
+                      !checkedFirstUserMessage,
                       let message = payload["message"] as? String {
-                return isCodexInternalPrompt(message)
+                if isCodexInternalPrompt(message) {
+                    return true
+                }
+                if !TaskTitleExtractor.stripBootstrapNoise(from: message).isEmpty {
+                    checkedFirstUserMessage = true
+                }
             } else if entryType == "response_item",
-                      (payload["type"] as? String) == "message",
-                      (payload["role"] as? String) == "user",
-                      let messageText = extractCodexMessageText(from: payload["content"]) {
-                return isCodexInternalPrompt(messageText)
+                      (payload["type"] as? String) == "message" {
+                let role = (payload["role"] as? String)?.lowercased()
+                if role == "developer" || role == "system" {
+                    if let messageText = extractCodexMessageText(from: payload["content"]),
+                       isCodexInternalPrompt(messageText) {
+                        return true
+                    }
+                } else if role == "user",
+                          !checkedFirstUserMessage,
+                          let messageText = extractCodexMessageText(from: payload["content"]) {
+                    if isCodexInternalPrompt(messageText) {
+                        return true
+                    }
+                    if !TaskTitleExtractor.stripBootstrapNoise(from: messageText).isEmpty {
+                        checkedFirstUserMessage = true
+                    }
+                }
             }
         }
         return false
@@ -1720,14 +1858,31 @@ public actor ConversationTitleResolver {
                     if parentId != nil {
                         isSubagent = true
                     }
-                    if let sourceDict = payload["source"] as? [String: Any], sourceDict["subagent"] != nil {
-                        isSubagent = true
-                    } else if let sourceStr = payload["source"] as? String, sourceStr.lowercased().contains("subagent") {
-                        isSubagent = true
+                    if let sourceDict = payload["source"] as? [String: Any] {
+                        if sourceDict["subagent"] != nil {
+                            isSubagent = true
+                        }
+                        if sourceDict["internal"] != nil {
+                            isInternal = true
+                        }
+                    } else if let sourceStr = payload["source"] as? String {
+                        if sourceStr.lowercased().contains("subagent") {
+                            isSubagent = true
+                        }
+                        if isCodexInternalSource(source: sourceStr, threadSource: nil) {
+                            isInternal = true
+                        }
                     }
-                    if let threadSourceStr = payload["thread_source"] as? String,
-                       threadSourceStr.lowercased().contains("subagent") {
-                        isSubagent = true
+                    if let threadSourceStr = payload["thread_source"] as? String {
+                        if threadSourceStr.lowercased().contains("subagent") {
+                            isSubagent = true
+                        }
+                        if isCodexInternalSource(source: nil, threadSource: threadSourceStr) {
+                            isInternal = true
+                        }
+                    }
+                    if isCodexInternalMemoryCwd(cwd) {
+                        isInternal = true
                     }
                     if let rawName = firstNonEmptyString(in: payload, keys: ["thread_name", "title"]) {
                         if isCodexInternalPrompt(rawName) {
@@ -1752,19 +1907,26 @@ public actor ConversationTitleResolver {
                         isIgnored = true
                     }
                 } else if entryType == "response_item",
-                          (payload["type"] as? String) == "message",
-                          (payload["role"] as? String)?.lowercased() == "user" {
-                    if !checkedFirstUserMessageForInternal,
-                       let messageText = extractCodexMessageText(from: payload["content"]) {
-                        if isCodexInternalPrompt(messageText) {
+                          (payload["type"] as? String) == "message" {
+                    let role = (payload["role"] as? String)?.lowercased()
+                    if role == "developer" || role == "system" {
+                        if let messageText = extractCodexMessageText(from: payload["content"]),
+                           isCodexInternalPrompt(messageText) {
                             isInternal = true
-                            checkedFirstUserMessageForInternal = true
-                        } else if !TaskTitleExtractor.stripBootstrapNoise(from: messageText).isEmpty {
-                            checkedFirstUserMessageForInternal = true
                         }
-                    }
-                    if codexMessageContentContainsIgnoreTag(payload["content"]) {
-                        isIgnored = true
+                    } else if role == "user" {
+                        if !checkedFirstUserMessageForInternal,
+                           let messageText = extractCodexMessageText(from: payload["content"]) {
+                            if isCodexInternalPrompt(messageText) {
+                                isInternal = true
+                                checkedFirstUserMessageForInternal = true
+                            } else if !TaskTitleExtractor.stripBootstrapNoise(from: messageText).isEmpty {
+                                checkedFirstUserMessageForInternal = true
+                            }
+                        }
+                        if codexMessageContentContainsIgnoreTag(payload["content"]) {
+                            isIgnored = true
+                        }
                     }
                 }
 
@@ -2424,7 +2586,7 @@ public actor ConversationTitleResolver {
             return nil
         }
 
-        let desired = ["name", "title", "preview", "first_user_message", "rollout_path"]
+        let desired = ["name", "title", "preview", "first_user_message", "rollout_path", "source", "thread_source", "cwd"]
         let selected = desired.filter { available.contains($0) }
         guard !selected.isEmpty else {
             return nil
@@ -2450,10 +2612,15 @@ public actor ConversationTitleResolver {
         let preview = indexByCol["preview"].flatMap { columnString(prepared, index: $0) }
         let firstMsg = indexByCol["first_user_message"].flatMap { columnString(prepared, index: $0) }
         let rolloutPath = indexByCol["rollout_path"].flatMap { columnString(prepared, index: $0) }
+        let source = indexByCol["source"].flatMap { columnString(prepared, index: $0) }
+        let threadSource = indexByCol["thread_source"].flatMap { columnString(prepared, index: $0) }
+        let cwd = indexByCol["cwd"].flatMap { columnString(prepared, index: $0) }
         let isIgnored = BrownieIgnoreTag.matches(name, stripBootstrap: false)
             || BrownieIgnoreTag.matches(title, stripBootstrap: false)
             || BrownieIgnoreTag.matches(preview, stripBootstrap: true)
             || BrownieIgnoreTag.matches(firstMsg, stripBootstrap: true)
+            || isCodexInternalSource(source: source, threadSource: threadSource)
+            || isCodexInternalMemoryCwd(cwd)
         return (isIgnored: isIgnored, rolloutPath: rolloutPath)
     }
 
@@ -2543,12 +2710,14 @@ public actor ConversationTitleResolver {
                 let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
                 return !trimmed.isEmpty && !isCodexInternalPrompt(trimmed)
             } ?? false
-            let isInternal = !hasCustomUserName && (
+            let internalByMeta = isCodexInternalSource(source: source, threadSource: threadSource)
+                || isCodexInternalMemoryCwd(cwd)
+            let isInternal = internalByMeta || (!hasCustomUserName && (
                 isCodexInternalPrompt(name)
                     || isCodexInternalPrompt(title)
                     || isCodexInternalPrompt(preview)
                     || isCodexInternalPrompt(firstMsg)
-            )
+            ))
             let isIgnored = BrownieIgnoreTag.matches(name, stripBootstrap: false)
                 || BrownieIgnoreTag.matches(title, stripBootstrap: false)
                 || BrownieIgnoreTag.matches(preview, stripBootstrap: true)

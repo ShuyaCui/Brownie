@@ -206,10 +206,14 @@ public enum HookNormalizer {
             || firstNonEmptyString(in: json, keys: ["parent_thread_id", "parentThreadId", "attached_thread_parent_id"]) != nil {
             return nil
         }
-        if let sourceDict = json["source"] as? [String: Any], sourceDict["subagent"] != nil {
+        if let sourceDict = json["source"] as? [String: Any],
+           (sourceDict["subagent"] != nil || sourceDict["internal"] != nil) {
             return nil
         }
-        if let sourceStr = json["source"] as? String, sourceStr.lowercased().contains("subagent") {
+        let sourceStr = json["source"] as? String
+        let threadSourceStr = firstNonEmptyString(in: json, keys: ["thread_source", "threadSource"])
+        if ConversationTitleResolver.isCodexSubagent(source: sourceStr, threadSource: threadSourceStr)
+            || ConversationTitleResolver.isCodexInternalSource(source: sourceStr, threadSource: threadSourceStr) {
             return nil
         }
 
@@ -218,6 +222,9 @@ public enum HookNormalizer {
             keys: ["session_id", "sessionId", "thread-id", "thread_id", "threadId"]
         )
         let cwd = firstNonEmptyString(in: json, keys: ["cwd", "working_directory", "workingDirectory"])
+        if ConversationTitleResolver.isCodexInternalMemoryCwd(cwd) {
+            return nil
+        }
         let promptText = extractPromptText(
             from: json,
             keys: ["prompt", "last_user_prompt", "lastUserPrompt", "input-messages", "input_messages", "inputMessages"]
@@ -240,12 +247,8 @@ public enum HookNormalizer {
             let expandedPath = (transcriptPath as NSString).expandingTildeInPath
             if FileManager.default.fileExists(atPath: expandedPath) {
                 let transcriptURL = URL(fileURLWithPath: expandedPath)
-                if ConversationTitleResolver.isCodexIgnoredRollout(at: transcriptURL) {
-                    return nil
-                }
-                if promptText == nil,
-                   (effectiveEvent == "PermissionRequest" || effectiveEvent == "Stop" || effectiveEvent == "SessionEnd" || effectiveEvent == "PostToolUse"),
-                   ConversationTitleResolver.isCodexInternalRollout(at: transcriptURL) {
+                if ConversationTitleResolver.isCodexIgnoredRollout(at: transcriptURL)
+                    || ConversationTitleResolver.isCodexInternalRollout(at: transcriptURL) {
                     return nil
                 }
             }

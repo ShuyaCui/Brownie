@@ -356,9 +356,10 @@ final class SessionStore {
         }
 
         if event.source == .codex
-            && (ConversationTitleResolver.isCodexInternalPrompt(event.promptText)
+            && (ConversationTitleResolver.isCodexInternalMemoryCwd(event.cwd)
+                || ConversationTitleResolver.isCodexInternalPrompt(event.promptText)
                 || ConversationTitleResolver.isCodexInternalPrompt(event.conversationTitle)) {
-            if needsPersist { persistState() }
+            purgeIgnoredSessions([event.sessionId], forcePersist: needsPersist)
             return
         }
 
@@ -1971,10 +1972,12 @@ final class SessionStore {
                 continue
             }
 
-            if record.source == .codex,
-               !record.isTitleCustom,
-               record.titleSource != .custom,
-               ConversationTitleResolver.isCodexInternalPrompt(meta.title?.title) {
+            if record.source == .codex
+                && (ConversationTitleResolver.isCodexInternalMemoryCwd(record.cwd)
+                    || (!record.isTitleCustom
+                        && record.titleSource != .custom
+                        && ConversationTitleResolver.isCodexInternalPrompt(meta.title?.title))) {
+                ignoredIdsFound.insert(record.id)
                 sessionIdsToRemove.insert(record.id)
                 continue
             }
@@ -2242,17 +2245,14 @@ final class SessionStore {
         }
 
         // Remove previously persisted Codex app-generated / memory consolidation background tasks.
-        sessions.removeAll { record in
-            record.source == .codex
-                && !record.isTitleCustom
-                && record.titleSource != .custom
-                && ConversationTitleResolver.isCodexInternalPrompt(record.title)
-        }
-
-        // Remove previously persisted sessions marked with [brownie:ignore].
         var persistedIgnoredIds = Set<String>()
         sessions.removeAll { record in
-            if BrownieIgnoreTag.matches(record.title, stripBootstrap: false) {
+            let isInternalCodex = record.source == .codex
+                && (ConversationTitleResolver.isCodexInternalMemoryCwd(record.cwd)
+                    || (!record.isTitleCustom
+                        && record.titleSource != .custom
+                        && ConversationTitleResolver.isCodexInternalPrompt(record.title)))
+            if isInternalCodex || BrownieIgnoreTag.matches(record.title, stripBootstrap: false) {
                 persistedIgnoredIds.insert(record.id)
                 return true
             }

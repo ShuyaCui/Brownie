@@ -2602,6 +2602,216 @@ final class BrownieCoreTests: XCTestCase {
     }
     #endif
 
+    // MARK: - Codex Memory Writing Agent Filtering
+
+    func testCodexMemoryWritingAgentFiltering() async throws {
+        // 1. Prompt detection (positives + non-matching user prose)
+        XCTAssertTrue(ConversationTitleResolver.isCodexInternalPrompt("Memory Writing Agent: Phase 1 (Single Rollout)"))
+        XCTAssertTrue(ConversationTitleResolver.isCodexInternalPrompt("# Memory Writing Agent: Phase 2 (Consolidation)"))
+        XCTAssertTrue(ConversationTitleResolver.isCodexInternalPrompt("Memory Writing Agent…"))
+        XCTAssertTrue(ConversationTitleResolver.isCodexInternalPrompt("Memory Writing Agent..."))
+        XCTAssertTrue(ConversationTitleResolver.isCodexInternalPrompt("Memory Writing Agent"))
+        XCTAssertTrue(
+            ConversationTitleResolver.isCodexInternalPrompt(
+                "You are a Memory Writing Agent. Your job: consolidate raw memories and rollout summaries."
+            )
+        )
+        XCTAssertTrue(
+            ConversationTitleResolver.isCodexInternalPrompt(
+                "Consolidate the following rollout summaries into memory_summary.md"
+            )
+        )
+        XCTAssertFalse(ConversationTitleResolver.isCodexInternalPrompt("让 memory writing agent 也不出现在 brownie 列表里"))
+        XCTAssertFalse(ConversationTitleResolver.isCodexInternalPrompt("Memory Writing Agent 为什么还会出现"))
+        XCTAssertFalse(ConversationTitleResolver.isCodexInternalPrompt("Fix memory writing agent bug"))
+
+        // 2. Internal source / thread_source detection
+        XCTAssertTrue(ConversationTitleResolver.isCodexInternalSource(source: #"{"internal":"memory_consolidation"}"#, threadSource: nil))
+        XCTAssertTrue(ConversationTitleResolver.isCodexInternalSource(source: "internal", threadSource: nil))
+        XCTAssertTrue(ConversationTitleResolver.isCodexInternalSource(source: nil, threadSource: "memory_consolidation"))
+        XCTAssertTrue(ConversationTitleResolver.isCodexInternalSource(source: "MemoryConsolidation", threadSource: nil))
+        XCTAssertTrue(ConversationTitleResolver.isCodexInternalSource(source: "memory_writing", threadSource: nil))
+        XCTAssertFalse(ConversationTitleResolver.isCodexInternalSource(source: "vscode", threadSource: nil))
+        XCTAssertFalse(ConversationTitleResolver.isCodexInternalSource(source: nil, threadSource: nil))
+
+        // 3. Memory workspace cwd detection
+        let customEnv = ["CODEX_HOME": "/tmp/custom-codex-home"]
+        XCTAssertTrue(ConversationTitleResolver.isCodexInternalMemoryCwd("~/.codex/memories"))
+        XCTAssertTrue(ConversationTitleResolver.isCodexInternalMemoryCwd("/Users/suya/.codex/memories_v2"))
+        XCTAssertTrue(ConversationTitleResolver.isCodexInternalMemoryCwd("/Users/suya/.codex/memories/rollout_summaries"))
+        XCTAssertTrue(ConversationTitleResolver.isCodexInternalMemoryCwd("/tmp/custom-codex-home/memories", environment: customEnv))
+        XCTAssertFalse(ConversationTitleResolver.isCodexInternalMemoryCwd("/Users/suya/Projects/memories"))
+        XCTAssertFalse(ConversationTitleResolver.isCodexInternalMemoryCwd("/Users/suya/.codex/skills"))
+
+        // 4. HookNormalizer filtering + rollout discovery
+        let fm = FileManager.default
+        let tempHome = try makeTempDirectory()
+        defer { try? fm.removeItem(at: tempHome) }
+
+        let now = Date()
+        let comps = Calendar(identifier: .gregorian).dateComponents([.year, .month, .day], from: now)
+        let dayDir = tempHome
+            .appendingPathComponent(".codex/sessions", isDirectory: true)
+            .appendingPathComponent(String(format: "%04d", comps.year ?? 2026), isDirectory: true)
+            .appendingPathComponent(String(format: "%02d", comps.month ?? 1), isDirectory: true)
+            .appendingPathComponent(String(format: "%02d", comps.day ?? 1), isDirectory: true)
+        try fm.createDirectory(at: dayDir, withIntermediateDirectories: true)
+
+        let phase1Id = "01a50000-0000-7000-8000-000000000001"
+        let phase2Id = "01a50000-0000-7000-8000-000000000002"
+        let realId = "01a50000-0000-7000-8000-000000000003"
+
+        let phase1URL = dayDir.appendingPathComponent("rollout-2026-12-30T08-00-00-\(phase1Id).jsonl")
+        let phase2URL = dayDir.appendingPathComponent("rollout-2026-12-30T08-01-00-\(phase2Id).jsonl")
+        let realURL = dayDir.appendingPathComponent("rollout-2026-12-30T08-02-00-\(realId).jsonl")
+
+        let phase1Rollout = [
+            #"{"type":"session_meta","payload":{"id":"\#(phase1Id)","cwd":"/Users/suya/Projects/app","source":"vscode"}}"#,
+            ##"{"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"# Memory Writing Agent: Phase 1 (Single Rollout)\nYou are a Memory Writing Agent. Your job: convert raw agent rollouts."}]}}"##,
+            #"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>ctx</environment_context>"}]}}"#,
+            #"{"type":"event_msg","payload":{"type":"item_completed"}}"#
+        ].joined(separator: "\n")
+        try Data(phase1Rollout.utf8).write(to: phase1URL)
+
+        let phase2Rollout = [
+            #"{"type":"session_meta","payload":{"id":"\#(phase2Id)","cwd":"/Users/suya/.codex/memories_v2","source":{"internal":"memory_consolidation"}}}"#,
+            #"{"type":"event_msg","payload":{"type":"user_message","message":"Update memory_summary.md"}}"#,
+            #"{"type":"event_msg","payload":{"type":"item_completed"}}"#
+        ].joined(separator: "\n")
+        try Data(phase2Rollout.utf8).write(to: phase2URL)
+
+        let realRollout = [
+            #"{"type":"session_meta","payload":{"id":"\#(realId)","cwd":"/Users/suya/Projects/Brownie","source":"vscode"}}"#,
+            #"{"type":"event_msg","payload":{"type":"user_message","message":"让 memory writing agent 也不出现在 brownie 列表里"}}"#,
+            #"{"type":"event_msg","payload":{"type":"item_completed"}}"#
+        ].joined(separator: "\n")
+        try Data(realRollout.utf8).write(to: realURL)
+
+        // Hook checks
+        XCTAssertNil(
+            HookNormalizer.normalize(
+                source: .codex,
+                eventName: "UserPromptSubmit",
+                stdinData: Data(#"{"session_id":"cx-mwa-1","prompt":"Memory Writing Agent: Phase 2 (Consolidation)","cwd":"/Users/suya/Projects/app"}"#.utf8)
+            )
+        )
+        XCTAssertNil(
+            HookNormalizer.normalize(
+                source: .codex,
+                eventName: "UserPromptSubmit",
+                stdinData: Data(#"{"session_id":"cx-mwa-2","prompt":"run","cwd":"/Users/suya/.codex/memories"}"#.utf8)
+            )
+        )
+        XCTAssertNil(
+            HookNormalizer.normalize(
+                source: .codex,
+                eventName: "Stop",
+                stdinData: Data(#"{"session_id":"cx-mwa-3","source":{"internal":"memory_consolidation"},"cwd":"/Users/suya/Projects/app"}"#.utf8)
+            )
+        )
+        XCTAssertNil(
+            HookNormalizer.normalize(
+                source: .codex,
+                eventName: "Stop",
+                stdinData: Data(#"{"session_id":"cx-mwa-4","thread_source":"memory_consolidation","cwd":"/Users/suya/Projects/app"}"#.utf8)
+            )
+        )
+
+        let phase1StopData = try JSONSerialization.data(withJSONObject: [
+            "session_id": phase1Id,
+            "cwd": "/Users/suya/Projects/app",
+            "prompt": "non-empty follow-up",
+            "transcript_path": phase1URL.path
+        ])
+        XCTAssertNil(HookNormalizer.normalize(source: .codex, eventName: "Stop", stdinData: phase1StopData))
+
+        let realPromptData = try JSONSerialization.data(withJSONObject: [
+            "session_id": realId,
+            "cwd": "/Users/suya/Projects/Brownie",
+            "prompt": "让 memory writing agent 也不出现在 brownie 列表里",
+            "transcript_path": realURL.path
+        ])
+        let realEvent = try XCTUnwrap(HookNormalizer.normalize(source: .codex, eventName: "UserPromptSubmit", stdinData: realPromptData))
+        XCTAssertEqual(realEvent.sessionId, realId)
+        XCTAssertEqual(realEvent.status, .running)
+
+        // Discovery check
+        let resolver = ConversationTitleResolver(homeDirectory: tempHome, environment: [:])
+        let discovered = await resolver.discoverActiveCodexThreads(now: now, trackedSessionIds: [])
+        XCTAssertEqual(Set(discovered.map(\.sessionId)), Set([realId]))
+    }
+
+    #if canImport(SQLite3)
+    func testCodexMemoryWritingAgentSQLiteFiltering() async throws {
+        let fm = FileManager.default
+        let tempHome = try makeTempDirectory()
+        defer { try? fm.removeItem(at: tempHome) }
+
+        let codexDir = tempHome.appendingPathComponent(".codex", isDirectory: true)
+        let rolloutsDir = codexDir.appendingPathComponent("rollouts", isDirectory: true)
+        try fm.createDirectory(at: rolloutsDir, withIntermediateDirectories: true)
+
+        let now = Date()
+        let nowSec = Int64(now.timeIntervalSince1970)
+        let nowMs = nowSec * 1000
+
+        let srcURL = rolloutsDir.appendingPathComponent("rollout-mem-src.jsonl")
+        let threadSrcURL = rolloutsDir.appendingPathComponent("rollout-mem-thread-src.jsonl")
+        let cwdURL = rolloutsDir.appendingPathComponent("rollout-mem-cwd.jsonl")
+        let nameURL = rolloutsDir.appendingPathComponent("rollout-mem-name.jsonl")
+        let realURL = rolloutsDir.appendingPathComponent("rollout-mem-real.jsonl")
+
+        for url in [srcURL, threadSrcURL, cwdURL, nameURL, realURL] {
+            try Data(#"{"type":"event_msg","payload":{"type":"item_completed"}}"#.utf8).write(to: url)
+        }
+
+        let dbURL = codexDir.appendingPathComponent("state_5.sqlite")
+        try executeSQL(at: dbURL, statements: [
+            """
+            CREATE TABLE threads (
+                id TEXT PRIMARY KEY,
+                rollout_path TEXT,
+                updated_at INTEGER,
+                updated_at_ms INTEGER,
+                source TEXT,
+                thread_source TEXT,
+                cwd TEXT,
+                name TEXT,
+                title TEXT,
+                preview TEXT,
+                first_user_message TEXT,
+                archived INTEGER,
+                attached_thread_parent_id TEXT
+            );
+            """,
+            "INSERT INTO threads VALUES ('cx-mem-src', '\(srcURL.path)', \(nowSec), \(nowMs), '{\"internal\":\"memory_consolidation\"}', NULL, '/Users/suya/Projects/app', 'Memory Job', 'Memory Job', '', '', 0, NULL);",
+            "INSERT INTO threads VALUES ('cx-mem-thread-src', '\(threadSrcURL.path)', \(nowSec), \(nowMs), 'vscode', 'memory_consolidation', '/Users/suya/Projects/app', 'Custom Name', '', '', '', 0, NULL);",
+            "INSERT INTO threads VALUES ('cx-mem-cwd', '\(cwdURL.path)', \(nowSec), \(nowMs), 'vscode', NULL, '/Users/suya/.codex/memories_v2', 'Custom Name 2', '', '', '', 0, NULL);",
+            "INSERT INTO threads VALUES ('cx-mem-name', '\(nameURL.path)', \(nowSec), \(nowMs), 'vscode', NULL, '/Users/suya/Projects/app', 'Memory Writing Agent: Phase 2 (Consolidation)', '', '', '', 0, NULL);",
+            "INSERT INTO threads VALUES ('cx-real', '\(realURL.path)', \(nowSec), \(nowMs), 'vscode', NULL, '/Users/suya/Projects/Brownie', 'Fix sidebar bug', '', 'Fix sidebar bug', 'Fix sidebar bug', 0, NULL);"
+        ])
+
+        let resolver = ConversationTitleResolver(homeDirectory: tempHome, environment: [:])
+        let discovered = await resolver.discoverActiveCodexThreads(
+            now: now,
+            trackedSessionIds: ["cx-mem-src", "cx-mem-thread-src", "cx-mem-cwd", "cx-mem-name"]
+        )
+        XCTAssertEqual(Set(discovered.map(\.sessionId)), Set(["cx-real"]))
+
+        for id in ["cx-mem-src", "cx-mem-thread-src", "cx-mem-cwd"] {
+            let meta = await resolver.resolveMetadata(
+                TitleLookupRequest(sessionId: id, source: .codex, transcriptPath: nil)
+            )
+            XCTAssertTrue(meta.isIgnored, "Expected \(id) to be marked ignored in resolveMetadata")
+        }
+
+        let realMeta = await resolver.resolveMetadata(
+            TitleLookupRequest(sessionId: "cx-real", source: .codex, transcriptPath: nil)
+        )
+        XCTAssertFalse(realMeta.isIgnored)
+    }
+    #endif
+
     // MARK: - Test Helpers
 
     private func makeTempDirectory() throws -> URL {
